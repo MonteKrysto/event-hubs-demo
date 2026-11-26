@@ -11,7 +11,7 @@ NPM = $(COMPOSE) run --rm --no-deps --entrypoint npm app
 
 .PHONY: help check env setup config pull build check-license up demo run ready produce \
 	flow-pull inspect sample db shell test-unit test test-recovery test-acceptance test-all \
-	status logs stop down restart reset web
+	status logs stop down restart reset web test-messaging intake-db intake-db-shell test-intake producer-db producer-db-shell test-outbox test-ordering
 
 help: ## Show commands and optional arguments (default)
 	@awk 'BEGIN { FS = ":.*## "; print "Fiber local demo\n\nUsage: make <target> [ARGS=\"...\"] [SERVICES=\"...\"]\n" } /^[a-zA-Z0-9_-]+:.*## / { printf "  %-18s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
@@ -43,9 +43,22 @@ check-license: env check
 up: check-license build ## Build and start PostgreSQL, Event Hubs, Azurite, and the receiver
 	@$(COMPOSE) up -d sink
 
-web: up ## Start both browser demos at http://localhost:58080 (or WEB_HOST_PORT)
+web: check-license build ## Start the split-screen messaging demo at http://localhost:58080
+	@$(COMPOSE) stop web
 	@$(COMPOSE) up -d web
-	@$(COMPOSE) port web 8088 | awk '{ print "\nOpen the browser demo at http://" $$0 "\nHumata: /humata   Flow: /flow   Side by side: /" }'
+	@$(COMPOSE) port web 8088 | awk '{ print "\nOpen the messaging playground at http://" $$0 "\n" }'
+
+intake-db: env check ## Start the dedicated centralized PostgreSQL database (port 55433)
+	@$(COMPOSE) up -d --wait intake-db
+
+intake-db-shell: intake-db ## Inspect centralized intake storage with psql
+	@$(COMPOSE) exec intake-db psql -U intake -d event_intake
+
+producer-db: env check ## Start the producer application's local PostgreSQL database (port 55434)
+	@$(COMPOSE) up -d --wait producer-db
+
+producer-db-shell: producer-db ## Inspect the application's records and local outbox with psql
+	@$(COMPOSE) exec producer-db psql -U producer -d producer_app
 
 demo: up ## Start services and run the complete send/receive/Flow demo
 	@$(APP) demo $(ARGS)
@@ -90,13 +103,29 @@ test-recovery: build ## Test webhooks, duplicate protection, outbox retries, and
 test-acceptance: up ## Test real Kafka traffic, replay, quarantine, and Flow interpretation
 	@$(NPM) run test:acceptance
 
-test-all: test test-acceptance ## Run the full suite and the Kafka acceptance exercise
+test-messaging: check-license build ## Test real Kafka delivery, outages, consumer groups, and recovery
+	@$(COMPOSE) up -d eventhubs postgres
+	@$(COMPOSE) run --rm --no-deps --entrypoint node app tests/playground-acceptance.js
+
+test-intake: build ## Test centralized HTTP acceptance, duplicate protection, and migration
+	@$(COMPOSE) up -d --wait postgres
+	@$(COMPOSE) run --rm --no-deps --entrypoint node app --test tests/intake.test.js tests/playground.test.js
+
+test-outbox: build ## Test the local outbox, atomic saves, intake outages, and duplicate recovery
+	@$(COMPOSE) up -d --wait postgres
+	@$(COMPOSE) run --rm --no-deps --entrypoint node app --test tests/app-outbox.test.js
+
+test-ordering: build ## Test encounter versions, retry isolation, shuffled arrivals, and gap recovery
+	@$(COMPOSE) up -d --wait postgres
+	@$(COMPOSE) run --rm --no-deps --entrypoint node app --test tests/ordering.test.js
+
+test-all: test test-acceptance test-messaging ## Run the full suite and both Kafka acceptance exercises
 
 status: check ## Show this demo's containers, including stopped ones
 	@$(COMPOSE) ps -a
 
 logs: check ## Follow recent logs; optionally select SERVICES="sink postgres"
-	@$(COMPOSE) logs --follow --tail 100 $(if $(strip $(SERVICES)),$(SERVICES),sink web eventhubs postgres)
+	@$(COMPOSE) logs --follow --tail 100 $(if $(strip $(SERVICES)),$(SERVICES),web producer-db intake intake-db eventhubs)
 
 stop: check ## Stop containers and preserve data; optionally select SERVICES
 	@$(COMPOSE) stop $(SERVICES)

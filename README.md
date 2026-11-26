@@ -1,16 +1,178 @@
-# Fiber: local Event Hubs + Kafka demo
+# Fiber: messaging playground
 
-A synthetic **Humata → Azure Event Hubs over Kafka → PostgreSQL event history → Flow** example. Producers, consumers, the Flow simulator, and tests all use **Node.js**. Docker Compose runs the applications, Microsoft's Event Hubs emulator, Azurite, and PostgreSQL.
+A split-screen learning demo: **application database + local outbox → central intake API + shared PostgreSQL queue → Azure Event Hubs over Kafka → two independent consumer groups**. The browser uses React and TypeScript; Node.js runs the APIs and real Kafka clients. Messages are simple encounter updates with stable IDs and source versions, separate from the original prior-authorization example.
 
-The story is `required → attempted → submitted → approved`. Later, Flow sees a missing-authorization claim denial, finds the approval for the same encounter and service date, and labels it `dispute_candidate` for human review. It never submits an appeal or changes another application's workflow.
+## Start
 
-## Walkthroughs
+Install and start Docker Desktop with Docker Compose v2. No host Node.js installation or Azure account is required.
 
-- [Browser demo walkthrough](docs/browser-demo-walkthrough.md): operate the Humata and Flow screens and follow a decision through the pipeline.
-- [Application walkthrough](docs/application-walkthrough.md): a simple explanation of what we built, the business scenario, and how the pieces work together.
-- [Producer code walkthrough](docs/producer-walkthrough.md): follow an event from creation through validation, publishing, and acknowledgment.
+```sh
+make setup
+# Read the Microsoft emulator license linked in .env.example.
+# Set ACCEPT_EULA=Y in .env after accepting it.
+make web
+```
 
-## What runs locally
+Open [the messaging playground](http://localhost:58080). Override `WEB_HOST_PORT` in `.env` if needed. `make setup` preserves existing settings and data.
+
+**Upgrading the existing messaging demo:** run `make web`. The ordering tables are added automatically; the emulator does not need restarting and existing data is preserved. Do not use `make reset` to upgrade: that deletes the databases.
+
+**Only when upgrading from the original authorization-only configuration:** the added `demo-messages` and `demo-messages-tests` topics are loaded at emulator startup. Run `make restart SERVICES=eventhubs`, then `make web`. Restarting the emulator clears its temporary broker log; PostgreSQL data is preserved.
+
+## Try it
+
+1. Choose **Encounter 1001** and click **Send 1 message**. The application saves the message, version 1, and its outgoing batch in one transaction. Its sender hands the batch to central intake, which saves its own copy before replying. The central publisher sends to Event Hubs, then **Group A** and **Group B** independently process it. Both panes show **Encounter 1001 · v1**. Send another to get v2; choosing **Encounter 1002** starts that encounter's independent version sequence at 1. Existing encounters continue from their saved version.
+2. Turn the **Producer** switch off and click **Send 100 messages**. **Waiting locally** increases. The app still saves messages, but does not hand them to central intake. Turn it on to drain the local outbox automatically.
+3. Turn **Central publisher** off and send another message. The local sender can finish its handoff, but **Waiting centrally** increases. Turn the central publisher on to deliver it to Event Hubs. These switches control two different stages.
+4. Select **Group A**, turn its consumer switch off, and send another 100 messages. **Group B** keeps processing. Select Group A: its **Waiting to process** counter grows. Turn it on to resume from its saved Kafka position. Selecting a group tab never pauses the other group. Each feed lists the newest update first; the processing order within an encounter is still v1, v2, v3.
+5. Run `make stop SERVICES=intake`, then create a message. The app still saves it locally. The UI labels central information as unavailable or stale. Run `make restart SERVICES=web`: the local outbox survives. Finally, run `make restart SERVICES=intake` and watch automatic handoff and delivery resume. Keep both sender switches on for this exercise. Restarting either Node service preserves the broker; restarting the emulator does not.
+
+Click a message to see its ID, partition, offset, or payload. Technical context stays in **What happens behind the scenes** at the bottom of the screen. Coral identifies the producer, blue identifies the consumer, and amber highlights waiting messages. Fonts are bundled locally for offline use. Both feeds show the latest 100 entries; older saved messages remain in PostgreSQL. Counts are totals, not just the visible entries.
+
+The application sender switch pauses local HTTP handoffs. The central publisher and consumer switches disconnect their Kafka clients. These simulate worker outages without stopping the API that accepts application messages. A request already in progress can finish while switching off. A genuine connection failure keeps messages pending at the responsible stage, displays the error, and retries with bounded backoff. Consumers reconnect after failures.
+
+## What is durable, and what is not
+
+- **Before central intake:** the app commits its synthetic business records (`app_messages`) and immutable outgoing batch (`app_outbox`) in one local PostgreSQL transaction. Its HTTP response confirms this local save only. If intake is unavailable, batches stay local and retry with the same request and event IDs. A failed local transaction keeps neither business records nor an outbox entry.
+- **Before Kafka:** central intake commits messages and a retry-safe request record to its separate PostgreSQL database before confirming acceptance. Only then does the app mark its batch handed off. If this reply is lost, the app retries the identical batch; central intake recognizes the duplicate. If the central publisher is off or Kafka is unavailable, accepted messages wait centrally until broker acknowledgment.
+- **After Kafka:** a group saves the message in its PostgreSQL inbox before committing its Kafka offset. It applies only consecutive encounter versions and records its per-encounter progress in the same database transaction. A gap is saved durably without applying the later version; when the missing version arrives, the contiguous waiting updates are applied automatically. Committing the Kafka offset confirms durable receipt, which can precede application during a gap. Stable IDs and unique stream versions prevent repeated processing after replay. Different groups intentionally maintain their own copies and progress.
+- **Local limits:** this is at-least-once delivery with deduplication, not an exactly-once guarantee. Consumer recovery is bounded by broker retention. The Event Hubs emulator loses its broker log when restarted; this demo does not automatically reconstruct previously acknowledged events after broker data loss. PostgreSQL volumes survive `make stop`, `make down`, and worker restarts; `make reset` deletes them. PostgreSQL itself must be available to accept messages.
+
+The `web` process serves React, owns the application's local PostgreSQL database, and runs its outbox sender. It has no Kafka or central database credentials. The separate `intake` process owns the central queue, its Kafka publisher, and the two demo consumers. Consumer receipt storage remains centralized for this learning demo; production consumers should choose storage appropriate to their own processing. PostgreSQL advisory locks prevent two demo workers from owning the same local outbox or central queue concurrently. Each group has one consumer; this demonstrates independent group progress, not load balancing among several members of one group.
+
+## Encounter ordering
+
+The guarantee is **per sending application + tenant + encounter**. These three values form the Kafka key, encoded as a JSON array to avoid ambiguous separators. Different applications own independent version sequences even if their encounter identifiers match. One authoritative database must allocate versions for a given stream; two unrelated databases must not independently allocate versions using the same stream identity.
+
+1. **Application save:** an `app_streams` row lock allocates consecutive versions, starting at 1, inside the transaction that saves business records and the immutable outbox payload. Concurrent saves serialize for that encounter. Rolled-back transactions and repeated request IDs consume no additional versions. A batch of 100 allocates 100 consecutive versions for the selected encounter. Versions are positive 64-bit integers represented as decimal strings in JSON.
+2. **Local handoff:** the sender selects the earliest pending batch for each encounter. Its backoff blocks that encounter's later batches while other encounters remain eligible. An uncertain acknowledgment retries the original IDs, versions, and content.
+3. **Central publication:** intake stores the supplied versions; it does not replace them with timestamps or central message numbers. Requests may arrive shuffled, but only `published_version + 1` is eligible for Kafka delivery. A version conflict returns `409` and rolls back the whole request. Broker acknowledgment and the published-version cursor commit together. A crash between broker acceptance and that commit may replay an event; consumers deduplicate it. Sending uses one in-flight Kafka request and the stable encounter key.
+4. **Consumer application:** each group has its own per-encounter cursor and durable inbox. It processes only a contiguous prefix starting at 1. If v3 arrives before v2, v3 remains saved but unapplied. Receiving v2 applies both in order, in one transaction. Other encounters can proceed, including on the same Kafka partition. A durable `applied_order` records processing order independently of wall-clock timestamps. In this demo, applying a simple message means marking it processed and advancing that cursor; a real consumer must include its business database updates in the same transaction.
+
+`make test-ordering` exercises concurrency, failures at both sending stages, conflicts, duplicate deliveries, persisted gaps, transactional application failures, and 64-bit precision. `make test-messaging` verifies real Kafka routing and per-group processing order, including actual HTTP arrival order **3, 1, 2** becoming processing order **1, 2, 3**, while an unrelated encounter continues.
+
+If a version never arrives, the stream deliberately waits. Recovery must replay the missing original event with its original ID/key/version from the source or retained history. There is no automatic history-lookup service or skip-gap control in this demo. A new consumer joining after required history has expired needs an agreed snapshot/bootstrap process; silently starting at the first available version would violate this contract. External side effects such as emails need their own idempotency/outbox strategy.
+
+The demo has two fixed partitions. Ordering does not impose a total order across different encounters. Keep the partition count stable while ordered traffic is active: changing it changes key routing and needs a drain/migration plan. Event Hubs preserves partition arrival order; it does not create business version order. See [Microsoft's partition guidance](https://learn.microsoft.com/en-us/azure/event-hubs/event-hubs-scalability), [partition-count changes](https://learn.microsoft.com/en-us/azure/event-hubs/dynamically-add-partitions), and [KafkaJS processing controls](https://kafka.js.org/docs/consuming).
+
+The upgrade preserves existing event IDs, payloads, and received history. Earlier unsequenced messages remain explicitly labeled **Earlier message**; they are not assigned invented versions. Previously saved unsequenced local batches can drain through the authenticated `/v1/legacy-events` compatibility endpoint. New ordered producers use `/v1/events`, which requires ordering metadata. The compatibility endpoint provides no encounter-ordering guarantee and is for draining old batches, not new integrations.
+
+Event Hubs is the broker; Kafka is the protocol used by KafkaJS. There is no separate Apache Kafka or Confluent broker. Azurite is the emulator's internal storage dependency. Browser updates use server-sent events from the Node API; the browser does not connect to Kafka.
+
+These group and offset behaviors follow the [KafkaJS consumer documentation](https://kafka.js.org/docs/consuming) and [Event Hubs terminology](https://learn.microsoft.com/en-us/azure/event-hubs/event-hubs-features).
+
+## Centralized intake storage
+
+The application now also has its own **separate** PostgreSQL service, `producer-db`: database `producer_app`, user `producer`, local password `producer-local-only`, loopback port `55434` (`PRODUCER_POSTGRES_HOST_PORT` overrides it), and volume `producer-data`. `make producer-db` starts it; `make producer-db-shell` opens psql. `make web` creates its tables automatically. This models one application's local database; another application would own its own database/outbox, while sharing the central intake API.
+
+| Local application table | Purpose |
+| --- | --- |
+| `app_messages` | Synthetic application business records |
+| `app_outbox` | Immutable outgoing batches, attempts, and confirmed central handoff |
+| `app_settings` | Application sender pause setting |
+| `app_streams` | Authoritative per-encounter source version counter |
+
+```sql
+SELECT event_id, body, request_id FROM app_messages ORDER BY sequence DESC LIMIT 20;
+SELECT request_id, message_count, attempts, handed_off_at, last_error
+FROM app_outbox ORDER BY created_at DESC LIMIT 20;
+```
+
+The local outbox and central queue are separate delivery responsibilities. Local records remain after handoff for this learning demo; no automatic cleanup is implemented. Existing central history is preserved and is **not** copied into the new local database, so local created totals can be smaller than historical central totals. The UI shows waiting counts separately and uses event IDs to match messages across stages.
+
+Start just the central database with `make intake-db`, or run `make web` for the complete system. The new PostgreSQL service is `intake-db`, database `event_intake`, user `intake`, local password `intake-local-only`, host port `55433`. Override the host port with `INTAKE_POSTGRES_HOST_PORT`. Data lives in its own `intake-data` Docker volume. The earlier `fiber` database on port `55432` remains available for the original command-line example.
+
+`make web` stops the browser service before a one-time import, then starts intake and the browser again. The import preserves existing message IDs/numbers, pending retries, broker coordinates, pause settings, and received history. It leaves the original database untouched and records completion in `intake_imports`; subsequent starts skip importing. Do not reset volumes to upgrade. Direct `docker compose up web` during the first upgrade can fail safely if the old browser still owns its queue; use `make web`.
+
+The intake API is published on loopback at `http://localhost:58081` (`INTAKE_HOST_PORT` overrides it). Server clients send `x-intake-api-key`; configure `INTAKE_API_KEY` in `.env`. The fallback `fiber-intake-local-only` is a local demo credential. The browser never receives this key; its Node server adds it to the internal HTTP request. This shared credential is not a production per-application/customer authorization design.
+
+Applications can submit simple messages without any PostgreSQL connection:
+
+```http
+POST /v1/events
+Content-Type: application/json
+x-intake-api-key: fiber-intake-local-only
+
+{
+  "application_id": "example-app",
+  "request_id": "10000000-0000-4000-8000-000000000001",
+  "messages": [
+    {
+      "id": "20000000-0000-4000-8000-000000000001",
+      "text": "Hello from another application",
+      "tenant_id": "example-customer",
+      "encounter_id": "encounter-123",
+      "version": "1"
+    }
+  ]
+}
+```
+
+A `202` response with `status: "accepted"` means the whole batch is durably stored, not that Event Hubs or a consumer has already processed it. Reuse the same request ID and exact message IDs, versions, and content after a timeout. An identical retry returns `duplicate: true`; conflicting request IDs, event IDs, or encounter versions return `409`. Up to 100 messages are accepted atomically. A missing earlier version delays publication for that encounter. New unsequenced requests are rejected with `400`. Different `application_id` values share the central database. This remains a simple demo contract, separate from the authorization schema and future SDK design.
+
+Applications can still use central intake directly without a local database, but those clients must retain unconfirmed requests themselves if they need pre-acceptance recovery. This demo's producer instead has the local outbox described above. The browser also retains an unconfirmed local save's request ID in memory and reuses it when retrying the same send button. A browser refresh loses that in-memory request ID; this is not a production durable client-side command journal. Once the application's database has committed, its outbox handles central retries independently of the browser.
+
+The central database currently contains:
+
+| Table | Purpose |
+| --- | --- |
+| `playground_messages` | Central outgoing queue, sending app, attempts, and broker acknowledgments |
+| `intake_requests` | Accepted requests and their original message lists for duplicate protection |
+| `playground_groups` / `playground_controls` | Demo group and publisher pause settings |
+| `playground_received` | Durable inbox, buffered gaps, and ordered application history, deduplicated per group |
+| `playground_streams` | Published version for each application's tenant/encounter stream |
+| `playground_consumer_streams` | Independently applied version for each group and stream |
+| `intake_imports` | Completed one-time imports |
+
+For example, `make intake-db-shell` opens psql, where you can inspect:
+
+```sql
+SELECT application_id, event_id, body, sent_at, attempts
+FROM playground_messages ORDER BY sequence DESC LIMIT 20;
+SELECT application_id, request_id, accepted_count, accepted_at
+FROM intake_requests ORDER BY accepted_at DESC LIMIT 20;
+```
+
+Restarting `web` does not stop central delivery. Stopping `intake` prevents new central acceptance and pauses its workers; locally saved messages continue to accumulate safely in the application database. Restarting `intake` resumes local handoff, central delivery, and group progress. `make down` preserves all three PostgreSQL volumes (application, central intake, and legacy authorization demo); `make reset` deletes all three and their history. No Azure resources are created by these commands.
+
+## Commands and code
+
+| Command | Purpose |
+| --- | --- |
+| `make web` | Build and run the split-screen demo and its dependencies |
+| `make logs SERVICES="web intake"` | Follow application and central delivery errors |
+| `make restart SERVICES=intake` | Restart central workers while keeping database and broker data |
+| `make intake-db` | Start the dedicated central PostgreSQL database |
+| `make intake-db-shell` | Inspect central storage with psql |
+| `make producer-db` | Start the application's local PostgreSQL database |
+| `make producer-db-shell` | Inspect application business records and local outbox |
+| `make test-outbox` | Test atomic local saves, intake outages, lost acknowledgments, and safe retries |
+| `make test-ordering` | Test per-encounter sequence allocation, retry isolation, conflicts, and consumer gap recovery |
+| `make test-intake` | Test HTTP acceptance, duplicate protection, and the history import |
+| `make test` | Run the full Node/database suite, including outbox and offset failure tests |
+| `make test-messaging` | Exercise actual Kafka sends, independent groups, pauses, catch-up, and worker restart on a separate test topic |
+| `make down` | Stop and remove containers while keeping PostgreSQL data |
+| `make help` | Show all commands |
+
+| File | Responsibility |
+| --- | --- |
+| `web/src/Playground.tsx` / `playground.css` | Split-screen React UI and live SSE subscription |
+| `src/playground-server.js` | Application save API, merged local/central state, and browser SSE |
+| `src/app-outbox.js` / `db/app-outbox.sql` | Atomic local business/outbox storage and HTTP handoff worker |
+| `src/message-ordering.js` | Shared encounter identity, 64-bit version validation, and Kafka key definition |
+| `src/intake-client.js` | Small HTTP adapter used by the demo; the future public SDK is not implemented |
+| `src/intake-server.js` | Authenticated central acceptance API, status, and demo worker controls |
+| `src/intake-migrate.js` | One-time, non-destructive import from the previous shared demo database |
+| `src/playground-runtime.js` | Kafka producer, retries, consumer lifecycles, save-before-offset processing |
+| `src/playground-store.js` / `db/playground.sql` | Durable outbox, group settings, per-group deduplication and received messages |
+| `config/eventhubs.json` | Dedicated `demo-messages` and `demo-messages-tests` topics, each with 2 partitions |
+| `tests/playground.test.js` / `playground-acceptance.js` | Database failure tests and real broker acceptance exercise |
+
+Production concerns such as redundant deployments, retention planning, source authentication, poison-message policy, and disaster recovery remain outside this local playground.
+
+The original business scenario and command-line instructions follow. The older browser walkthroughs in `docs/` describe the previous Humata/Flow interface.
+
+## Original authorization demo (command line)
 
 ```mermaid
 flowchart LR
@@ -42,25 +204,7 @@ No cloud account, Azure resources, or real patient data are needed. Initial imag
 
 Prerequisites: Docker Desktop running with Docker Compose v2. The images support native Apple Silicon and x86-64. All commands below run in containers, so no host Node.js installation is required.
 
-### Browser demo
-
-After setting `ACCEPT_EULA=Y` in `.env`, start the React/TypeScript interfaces and local Node API:
-
-```sh
-make web
-```
-
-Open [both apps side by side](http://localhost:58080), [Humata](http://localhost:58080/humata), or [Flow](http://localhost:58080/flow). Use **New encounter** to create fresh synthetic identities without deleting prior history. Both routes share the active scenario, so they can be opened in separate browser windows.
-
-Choose any of the six authorization actions in Humata; all are visible on the encounter. For a first run, choose **Approve authorization**, wait for **Shared successfully**, then use **Load latest update** and **Evaluate denial** in Flow. Flow uses only the information you explicitly load. Event history, delivery details, and the connection diagram are available in expandable sections. `make down` stops the web service along with the rest of the demo. Set `WEB_HOST_PORT` in `.env` to change the browser port.
-
-Use **Add sample encounters** to add 48 fictional encounters and 126 authorization events through the Kafka pipeline. Select a case from the **Encounter** list; expand **Encounter details** for payer, procedure, provider, claim amount, and dates. The **Original claim denial** stays separate from the side-by-side **Humata’s latest status** and **Loaded in Flow** values. Each encounter retains its own loaded data and evaluation. Existing data is kept, and adding the sample set again does not duplicate it.
-
-Expand **Delivery lab** in Humata to simulate HTTP delivery failures, duplicate webhooks, and a skipped webhook recovered through Humata’s simulated history API. Start with **New encounter** for a clean experiment. Optional controls pause our Event Hubs publisher or make the source API unavailable. The [delivery lab walkthrough](docs/browser-demo-walkthrough.md#delivery-lab-failures-duplicates-and-api-recovery) explains each experiment.
-
-New browser decisions follow **Humata → signed HTTP webhook → receiver inbox + outbox → Event Hubs over Kafka → history receiver → PostgreSQL → explicit Flow load**. The API recovery job fetches the simulated source history over HTTP and uses the same inbox/outbox transaction. Recovery bookmarks commit with each saved page; they never advance just because a request was made. Humata’s source history and our receiver tables share one local PostgreSQL instance for convenience, with separate transactions and HTTP boundaries. The CLI retains its original direct Kafka producer.
-
-The existing command-line workflow below remains available and uses its own saved scenario.
+The browser on this branch is the messaging playground described above. The original Humata/Flow command-line demo remains available through `make demo`, `make produce`, and `make flow-pull`. Its earlier UI source and walkthroughs are retained for reference, but the browser routes now show the playground.
 
 The Makefile provides shortcuts for the full workflow:
 
@@ -76,14 +220,16 @@ make help        # List every target.
 | Command | Purpose |
 | --- | --- |
 | `make up` / `make ready` | Build/start the services; optionally wait for Kafka readiness |
-| `make web` | Start the React interfaces and browser API |
+| `make web` | Start the split-screen messaging playground |
 | `make produce` / `make flow-pull` | Publish the saved scenario / run Flow's batch |
 | `make inspect` / `make db` | Inspect saved data / open PostgreSQL's interactive client |
 | `make sample > scenario.json` | Generate fresh event JSON; build output goes to stderr |
 | `make test-unit` | Run domain tests without starting services |
 | `make test` | Run the Node.js suite against PostgreSQL |
 | `make test-recovery` | Test HTTP webhook failures, duplicates, outbox retries, and paginated API recovery |
-| `make test-acceptance` / `make test-all` | Run Kafka acceptance / both test suites |
+| `make test-acceptance` | Run the original authorization Kafka acceptance exercise |
+| `make test-messaging` | Run the messaging playground Kafka acceptance exercise |
+| `make test-all` | Run the database suite and both Kafka acceptance exercises |
 | `make status` / `make logs SERVICES=sink` | Show containers / follow receiver logs |
 | `make stop` / `make down` | Stop / remove containers while preserving database data |
 | `make restart SERVICES=sink` | Restart only the receiver |

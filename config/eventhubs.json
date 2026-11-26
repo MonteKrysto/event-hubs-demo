@@ -11,6 +11,14 @@
         "Name": "prior-authorization-tests",
         "PartitionCount": 2,
         "ConsumerGroups": [{"Name": "r1dp-tests"}]
+      }, {
+        "Name": "demo-messages",
+        "PartitionCount": 2,
+        "ConsumerGroups": []
+      }, {
+        "Name": "demo-messages-tests",
+        "PartitionCount": 2,
+        "ConsumerGroups": []
       }]
     }],
     "LoggingConfig": {"Type": "Console"}
