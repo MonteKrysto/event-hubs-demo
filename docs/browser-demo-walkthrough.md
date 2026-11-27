@@ -159,13 +159,13 @@ Kafka is the protocol used by the Node producer and receiver to communicate with
 | React/TypeScript screens | [web/src/main.tsx](../web/src/main.tsx) |
 | Delivery feedback, optional progress, and evaluation | [web/src/LearningUI.tsx](../web/src/LearningUI.tsx), [web/src/learning.ts](../web/src/learning.ts) |
 | Responsive styles | [web/src/styles.css](../web/src/styles.css), [web/src/clarity.css](../web/src/clarity.css) |
-| Decision-specific source evidence | [src/demo-evidence.js](../src/demo-evidence.js) |
-| HTTP API and live updates | [src/web-server.js](../src/web-server.js) |
-| Scenario, publication, pull, and review operations | [src/demo-service.js](../src/demo-service.js) |
-| Webhook receiver, durable outbox worker, source API, and recovery | [src/integration.js](../src/integration.js) |
+| Decision-specific source evidence | [src/authorization/demo/evidence.ts](../src/authorization/demo/evidence.ts) |
+| HTTP API and live updates | [src/authorization/http/app.ts](../src/authorization/http/app.ts) |
+| Scenario, publication, pull, and review operations | [src/authorization/demo/service.ts](../src/authorization/demo/service.ts) |
+| Webhook receiver, durable outbox worker, source API, and recovery | [src/authorization/integration/service.ts](../src/authorization/integration/service.ts) |
 | Delivery lab controls | [web/src/DeliveryLab.tsx](../web/src/DeliveryLab.tsx) |
-| Fictional encounter catalog | [src/sample-encounters.js](../src/sample-encounters.js) |
-| Kafka producer and receiver | [src/transport.js](../src/transport.js) |
+| Fictional encounter catalog | [src/authorization/demo/samples.ts](../src/authorization/demo/samples.ts) |
+| Kafka producer and receiver | [src/authorization/transport/publish.ts](../src/authorization/transport/publish.ts) |
 | Database tables | [db/schema.sql](../db/schema.sql) |
 
 The Node API serves the built React files and sends browser updates through Server-Sent Events. It checks PostgreSQL about once a second and broadcasts current state. Event Hubs availability is checked periodically; receiver availability comes from broker heartbeat instrumentation.

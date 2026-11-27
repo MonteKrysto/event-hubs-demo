@@ -2,14 +2,14 @@
 
 The producer has two main parts:
 
-- **Create the events:** `scenario()` in [src/domain.js](../src/domain.js).
-- **Send them to Event Hubs:** `publish()` in [src/transport.js](../src/transport.js).
+- **Create the events:** `scenario()` in [src/authorization/domain/scenario.ts](../src/authorization/domain/scenario.ts).
+- **Send them to Event Hubs:** `publish()` in [src/authorization/transport/publish.ts](../src/authorization/transport/publish.ts).
 
 This walkthrough follows what happens when you run `make produce`. For the wider business story, see the [application walkthrough](application-walkthrough.md).
 
 ## 1. The command starts the publishing process
 
-The command reaches the `produce` branch in [src/cli.js](../src/cli.js):
+The command reaches the `produce` branch in [src/apps/cli.ts](../src/apps/cli.ts):
 
 ```js
 await waitReady();
@@ -22,7 +22,7 @@ In plain English:
 
 > Wait until Event Hubs is reachable, get our example events, and publish them.
 
-The default scenario is saved in PostgreSQL by `savedScenario()` in [src/history.js](../src/history.js). The first use saves the example events. Subsequent runs reuse those saved events, including their original IDs and timestamps, which lets us practice replaying the same information.
+The default scenario is saved in PostgreSQL by `savedScenario()` in [src/authorization/postgres/history.ts](../src/authorization/postgres/history.ts). The first use saves the example events. Subsequent runs reuse those saved events, including their original IDs and timestamps, which lets us practice replaying the same information.
 
 If you supply a custom event file with `--file`, the command reads those events instead.
 

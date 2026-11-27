@@ -2,6 +2,10 @@
 
 A split-screen learning demo: **application database + local outbox → central intake API + shared PostgreSQL queue → Azure Event Hubs over Kafka → two independent consumer groups**. The browser uses React and TypeScript; Node.js runs the APIs and real Kafka clients. Messages are simple encounter updates with stable IDs and source versions, separate from the original prior-authorization example.
 
+## Backend architecture
+
+The backend is strict TypeScript with Express APIs, feature modules, typed worker/repository interfaces, and small process entrypoints. Start with the [backend architecture guide](docs/backend-architecture.md) for the folder structure, dependency rules, transaction boundaries, testing strategy, and production scaling limits. Docker builds and checks the backend before running compiled JavaScript.
+
 ## Start
 
 Install and start Docker Desktop with Docker Compose v2. No host Node.js installation or Azure account is required.
@@ -140,6 +144,7 @@ Restarting `web` does not stop central delivery. Stopping `intake` prevents new 
 | Command | Purpose |
 | --- | --- |
 | `make web` | Build and run the split-screen demo and its dependencies |
+| `make check-code` | Compile strict TypeScript and check module boundaries and size limits |
 | `make logs SERVICES="web intake"` | Follow application and central delivery errors |
 | `make restart SERVICES=intake` | Restart central workers while keeping database and broker data |
 | `make intake-db` | Start the dedicated central PostgreSQL database |
@@ -157,16 +162,17 @@ Restarting `web` does not stop central delivery. Stopping `intake` prevents new 
 | File | Responsibility |
 | --- | --- |
 | `web/src/Playground.tsx` / `playground.css` | Split-screen React UI and live SSE subscription |
-| `src/playground-server.js` | Application save API, merged local/central state, and browser SSE |
-| `src/app-outbox.js` / `db/app-outbox.sql` | Atomic local business/outbox storage and HTTP handoff worker |
-| `src/message-ordering.js` | Shared encounter identity, 64-bit version validation, and Kafka key definition |
-| `src/intake-client.js` | Small HTTP adapter used by the demo; the future public SDK is not implemented |
-| `src/intake-server.js` | Authenticated central acceptance API, status, and demo worker controls |
-| `src/intake-migrate.js` | One-time, non-destructive import from the previous shared demo database |
-| `src/playground-runtime.js` | Kafka producer, retries, consumer lifecycles, save-before-offset processing |
-| `src/playground-store.js` / `db/playground.sql` | Durable outbox, group settings, per-group deduplication and received messages |
+| `src/apps/producer.ts` / `src/playground/` | Process composition, application API, merged state, and SSE |
+| `src/producer/postgres/` / `db/app-outbox.sql` | Atomic local business/outbox storage |
+| `src/producer/outbox-sender.ts` | HTTP handoff and retry worker using typed ports |
+| `src/messaging/ordering.ts` | Shared encounter identity, 64-bit version validation, and Kafka key definition |
+| `src/producer/intake-client.ts` | Small HTTP adapter used by the demo; the future public SDK is not implemented |
+| `src/intake/http/app.ts` | Authenticated central acceptance API, status, and demo worker controls |
+| `src/intake/migration/import.ts` | One-time, non-destructive import from the previous shared demo database |
+| `src/delivery/` | Separate publisher, consumer lifecycles, batch processing, and runtime coordination |
+| `src/intake/postgres/` / `db/playground.sql` | Atomic acceptance, publication progress, consumer inbox, and read queries |
 | `config/eventhubs.json` | Dedicated `demo-messages` and `demo-messages-tests` topics, each with 2 partitions |
-| `tests/playground.test.js` / `playground-acceptance.js` | Database failure tests and real broker acceptance exercise |
+| `tests/integration/playground.test.js` / `tests/acceptance/playground-acceptance.js` | Database failure tests and real broker acceptance exercise |
 
 Production concerns such as redundant deployments, retention planning, source authentication, poison-message policy, and disaster recovery remain outside this local playground.
 
@@ -340,10 +346,10 @@ The tables are defined in `db/schema.sql` and initialized by the application. Bo
 
 | File | Start here to learn |
 | --- | --- |
-| `src/transport.js` | KafkaJS configuration, producer acknowledgments, consumer, and manual offset commits |
-| `src/history.js` | Parameterized PostgreSQL queries, transactions, deduplication, quarantine, and Flow snapshots |
-| `src/domain.js` | Synthetic events, schema validation, identity mapping, and interpretation |
-| `src/cli.js` | Commands and the end-to-end verification sequence |
+| `src/infrastructure/kafka/` / `src/authorization/transport/` | KafkaJS configuration, readiness, producer acknowledgments, consumer, and manual offsets |
+| `src/authorization/postgres/history.ts` | Parameterized PostgreSQL queries, transactions, deduplication, quarantine, and Flow snapshots |
+| `src/authorization/domain/index.ts` | Synthetic events, schema validation, identity mapping, and interpretation |
+| `src/apps/cli.ts` / `src/authorization/cli/` | CLI entrypoint, commands, and end-to-end verification |
 | `db/schema.sql` | Event history, receipts, rejections, Flow batches, and replay fixtures |
 | `schemas/prior-authorization.v1.json` | Proposed event contract |
 
@@ -410,7 +416,7 @@ Kafka coordinates are diagnostic, not globally unique: offsets can restart after
 Start the services and build the image first, then run the Node test suite:
 
 ```sh
-docker compose run --rm --no-deps --entrypoint npm app test
+docker compose run --rm --no-deps --entrypoint npm app run test:compiled
 ```
 
 The suite includes domain tests, tests against **real PostgreSQL** in disposable isolated schemas, and checks that failed storage prevents Kafka commits. It covers duplicate/concurrent delivery, conflicting revisions, malformed events, tenant isolation, ambiguous mappings, date coverage, atomic rollback, saved replay IDs, and 64-bit offsets.
@@ -423,7 +429,7 @@ docker compose run --rm --no-deps --entrypoint npm app run test:acceptance
 
 It starts a Node consumer, publishes a separate encounter in reverse sequence order, sends a duplicate and invalid JSON, verifies four stored facts and quarantine, then confirms Flow selects the approval. It uses the dedicated `prior-authorization-tests` event hub and a disposable PostgreSQL schema, leaving the default scenario untouched.
 
-For host development, install Node.js 24+, run `npm ci`, and use `npm run test:unit` for domain-only tests. PostgreSQL-backed tests also need `DATABASE_URL`, for example `postgresql://fiber:fiber-local-only@localhost:55432/fiber`. The tested Kafka path keeps clients inside Compose to avoid broker-address differences between host and container networking.
+For host development, install Node.js 24+, run `npm ci`, and use `npm run test:unit` for unit tests. PostgreSQL-backed tests also need `DATABASE_URL`, for example `postgresql://fiber:fiber-local-only@localhost:55432/fiber`. The tested Kafka path keeps clients inside Compose to avoid broker-address differences between host and container networking.
 
 ## Stop and reset
 

@@ -11,7 +11,7 @@ NPM = $(COMPOSE) run --rm --no-deps --entrypoint npm app
 
 .PHONY: help check env setup config pull build check-license up demo run ready produce \
 	flow-pull inspect sample db shell test-unit test test-recovery test-acceptance test-all \
-	status logs stop down restart reset web test-messaging intake-db intake-db-shell test-intake producer-db producer-db-shell test-outbox test-ordering
+	status logs stop down restart reset web test-messaging intake-db intake-db-shell test-intake producer-db producer-db-shell test-outbox test-ordering check-code
 
 help: ## Show commands and optional arguments (default)
 	@awk 'BEGIN { FS = ":.*## "; print "Fiber local demo\n\nUsage: make <target> [ARGS=\"...\"] [SERVICES=\"...\"]\n" } /^[a-zA-Z0-9_-]+:.*## / { printf "  %-18s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
@@ -34,7 +34,7 @@ config: env check ## Validate the Compose configuration without printing credent
 pull: check ## Download the emulator, Azurite, and PostgreSQL images
 	@$(COMPOSE) pull eventhubs azurite postgres
 
-build: check ## Build the shared Node.js producer/consumer image
+build: check ## Compile TypeScript and build the shared application image
 	@$(COMPOSE) build sink
 
 check-license: env check
@@ -89,35 +89,37 @@ db: env check ## Start PostgreSQL and open an interactive psql session
 shell: build ## Open a shell inside the Node.js application image
 	@$(COMPOSE) run --rm --no-deps --entrypoint /bin/sh app
 
-test-unit: build ## Run domain-only Node.js tests without starting services
-	@$(NPM) run test:unit
+check-code: build ## Compile strict TypeScript and validate backend boundaries and size limits
+
+test-unit: build ## Run isolated unit tests without starting services
+	@$(NPM) run test:unit:compiled
 
 test: build ## Start PostgreSQL and run the Node.js/database test suite
 	@$(COMPOSE) up -d --wait postgres
-	@$(NPM) test
+	@$(NPM) run test:compiled
 
 test-recovery: build ## Test webhooks, duplicate protection, outbox retries, and API recovery
 	@$(COMPOSE) up -d --wait postgres
-	@$(COMPOSE) run --rm --no-deps --entrypoint node app --test tests/integration.test.js tests/learning.test.js
+	@$(COMPOSE) run --rm --no-deps --entrypoint node app --test tests/integration/integration.test.js tests/unit/learning.test.js
 
 test-acceptance: up ## Test real Kafka traffic, replay, quarantine, and Flow interpretation
 	@$(NPM) run test:acceptance
 
 test-messaging: check-license build ## Test real Kafka delivery, outages, consumer groups, and recovery
 	@$(COMPOSE) up -d eventhubs postgres
-	@$(COMPOSE) run --rm --no-deps --entrypoint node app tests/playground-acceptance.js
+	@$(COMPOSE) run --rm --no-deps --entrypoint node app tests/acceptance/playground-acceptance.js
 
 test-intake: build ## Test centralized HTTP acceptance, duplicate protection, and migration
 	@$(COMPOSE) up -d --wait postgres
-	@$(COMPOSE) run --rm --no-deps --entrypoint node app --test tests/intake.test.js tests/playground.test.js
+	@$(COMPOSE) run --rm --no-deps --entrypoint node app --test tests/integration/intake.test.js tests/integration/playground.test.js
 
 test-outbox: build ## Test the local outbox, atomic saves, intake outages, and duplicate recovery
 	@$(COMPOSE) up -d --wait postgres
-	@$(COMPOSE) run --rm --no-deps --entrypoint node app --test tests/app-outbox.test.js
+	@$(COMPOSE) run --rm --no-deps --entrypoint node app --test tests/integration/app-outbox.test.js
 
 test-ordering: build ## Test encounter versions, retry isolation, shuffled arrivals, and gap recovery
 	@$(COMPOSE) up -d --wait postgres
-	@$(COMPOSE) run --rm --no-deps --entrypoint node app --test tests/ordering.test.js
+	@$(COMPOSE) run --rm --no-deps --entrypoint node app --test tests/integration/ordering-*.test.js
 
 test-all: test test-acceptance test-messaging ## Run the full suite and both Kafka acceptance exercises
 

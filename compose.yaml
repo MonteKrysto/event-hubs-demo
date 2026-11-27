@@ -92,7 +92,7 @@ services:
   web:
     image: fiber-event-hub-demo:local
     build: .
-    entrypoint: ["node", "src/playground-server.js"]
+    entrypoint: ["node", "dist/server/apps/producer.js"]
     environment:
       APP_DATABASE_URL: postgresql://producer:producer-local-only@producer-db:5432/producer_app
       INTAKE_BASE_URL: http://intake:8089
@@ -109,7 +109,7 @@ services:
   intake-migrate:
     image: fiber-event-hub-demo:local
     build: .
-    entrypoint: ["node", "src/intake-migrate.js"]
+    entrypoint: ["node", "dist/server/apps/migrate.js"]
     environment:
       DATABASE_URL: postgresql://intake:intake-local-only@intake-db:5432/event_intake
       LEGACY_DATABASE_URL: postgresql://fiber:fiber-local-only@postgres:5432/fiber
@@ -121,7 +121,7 @@ services:
   intake:
     image: fiber-event-hub-demo:local
     build: .
-    entrypoint: ["node", "src/intake-server.js"]
+    entrypoint: ["node", "dist/server/apps/intake.js"]
     environment:
       <<: *app-env
       DATABASE_URL: postgresql://intake:intake-local-only@intake-db:5432/event_intake
