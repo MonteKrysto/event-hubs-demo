@@ -2,7 +2,6 @@ export class AppError extends Error {
   constructor(
     message: string,
     readonly status = 400,
-    readonly simulated = false,
   ) {
     super(message);
   }
@@ -15,8 +14,4 @@ export const errorStatus = (error: unknown): number | undefined =>
   "status" in error &&
   typeof error.status === "number"
     ? error.status
-    : undefined;
-export const errorProperty = (error: unknown, key: string): unknown =>
-  error !== null && typeof error === "object"
-    ? Reflect.get(error, key)
     : undefined;

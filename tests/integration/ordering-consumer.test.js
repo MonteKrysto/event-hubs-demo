@@ -1,195 +1,166 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { AppStore } from "../../dist/server/producer/postgres/store.js";
-import { AppSender } from "../../dist/server/producer/outbox-sender.js";
-import { MessageStore } from "../../dist/server/intake/postgres/store.js";
-import { MessageRuntime } from "../../dist/server/delivery/runtime.js";
+import { directFixture } from "../helpers/direct-fixture.js";
+import { ConsumerStore } from "../../dist/server/consumer/postgres/store.js";
+import { consumerSnapshot } from "../../dist/server/consumer/postgres/snapshot.js";
+import { applyBatch } from "../../dist/server/delivery/batch.js";
 import { orderingKey } from "../../dist/server/messaging/ordering.js";
+import { testDatabaseUrl } from "../helpers/test-database.js";
+const f = directFixture();
+const identity = {
+  application_id: "test-source",
+  tenant_id: "customer",
+  encounter_id: "a",
+};
+const event = (version, extra = {}) => ({
+  id: randomUUID(),
+  number: String(version),
+  text: `Update ${version}`,
+  created_at: new Date().toISOString(),
+  ...identity,
+  ...extra,
+  version: String(version),
+});
+const record = (payload, offset = "0") => ({
+  topic: f.inbox.topic,
+  partition: 0,
+  message: {
+    offset,
+    key: Buffer.from(orderingKey(payload.application_id, payload)),
+    value: Buffer.from(JSON.stringify(payload)),
+  },
+});
+const snapshot = () => consumerSnapshot(f.inbox);
 
-import { orderingFixture } from "../helpers/ordering-fixture.js";
-const fixture = orderingFixture();
-const { a, b, request, accept, receive, rowFor } = fixture;
-
-test("each consumer durably buffers gaps, applies a contiguous sequence after recovery, and ignores old duplicates", async () => {
-  const input = request([1, 2, 3]);
-  await accept(input);
-  const rows = await Promise.all(input.messages.map((m) => rowFor(m.id)));
-  const [g, h] = await fixture.central.groups();
-  await receive(g.group_id, rows[2], "3");
-  let state = await fixture.central.snapshot();
-  assert.equal(state.groups[0].received, 0);
-  assert.equal(state.groups[0].buffered, 1);
-  assert.equal(state.groups[0].streams[0].last_version, "0");
-  const other = request([1], b);
-  await accept(other);
-  await receive(g.group_id, await rowFor(other.messages[0].id), "4");
-  assert.equal(
-    (await fixture.central.snapshot()).groups[0].received,
-    1,
-    "a gap does not stop another encounter",
+test("consumer buffers gaps durably, processes unrelated encounters, recovers in order and ignores duplicate delivery", async () => {
+  const [a, b] = await f.inbox.groups();
+  const events = [event(1), event(2), event(3)];
+  await f.inbox.receive(a.group_id, record(events[2]));
+  assert.equal((await snapshot()).groups[0].buffered, 1);
+  await f.inbox.receive(
+    a.group_id,
+    record(event(1, { encounter_id: "other" })),
   );
-  const reopened = await new MessageStore({
-    schema: fixture.central.schema,
+  assert.equal((await snapshot()).groups[0].received, 1);
+  const reopened = await new ConsumerStore({
+    connectionString: testDatabaseUrl(),
+    schema: f.inbox.schema,
   }).init();
   try {
-    assert.equal((await reopened.snapshot()).groups[0].buffered, 1);
+    assert.equal((await consumerSnapshot(reopened)).groups[0].buffered, 1);
   } finally {
     await reopened.close();
   }
-  await receive(g.group_id, rows[0], "5");
-  assert.equal(
-    (await fixture.central.snapshot()).groups[0].streams.find(
-      (s) => s.encounter_id === a.encounter_id,
-    ).last_version,
-    "1",
-  );
-  await receive(g.group_id, rows[1], "6");
-  const applied = (
-    await fixture.central.pool.query(
-      "SELECT source_version,applied_at FROM playground_received WHERE topic=$1 AND group_id=$2 AND ordering_key=$3 ORDER BY applied_order",
-      [fixture.central.topic, g.group_id, rows[0].ordering_key],
-    )
-  ).rows;
+  await f.inbox.receive(a.group_id, record(events[0]));
+  await f.inbox.receive(a.group_id, record(events[1]));
+  const ordered = async () =>
+    (
+      await f.inbox.pool.query(
+        "SELECT source_version,applied_at FROM consumer_inbox WHERE group_id=$1 AND payload->>'encounter_id'='a' ORDER BY applied_order",
+        [a.group_id],
+      )
+    ).rows;
+  const before = await ordered();
   assert.deepEqual(
-    applied.map((r) => r.source_version),
+    before.map((r) => r.source_version),
     ["1", "2", "3"],
   );
-  await receive(g.group_id, rows[1], "7");
-  assert.deepEqual(
-    (
-      await fixture.central.pool.query(
-        "SELECT source_version,applied_at FROM playground_received WHERE topic=$1 AND group_id=$2 AND ordering_key=$3 ORDER BY applied_order",
-        [fixture.central.topic, g.group_id, rows[0].ordering_key],
-      )
-    ).rows,
-    applied,
-  );
-  assert.equal((await fixture.central.snapshot()).groups[1].received, 0);
-  for (const row of rows) await receive(h.group_id, row);
-  state = await fixture.central.snapshot();
-  assert.equal(state.groups[0].buffered, 0);
-  assert.equal(state.groups[1].received, 3);
+  await f.inbox.receive(a.group_id, record(events[1], "8"));
+  assert.deepEqual(await ordered(), before);
+  for (const message of events)
+    await f.inbox.receive(b.group_id, record(message));
+  assert.equal((await snapshot()).groups[1].received, 3);
   await assert.rejects(
-    receive(g.group_id, { ...rows[1], body: "changed content" }),
+    f.inbox.receive(a.group_id, record({ ...events[1], text: "changed" })),
     /different content/,
   );
   await assert.rejects(
-    receive(g.group_id, { ...rows[1], event_id: randomUUID() }),
+    f.inbox.receive(a.group_id, record({ ...events[1], id: randomUUID() })),
     /different content/,
   );
 });
-
-test("a failed application of a recovered gap rolls back inbox and progress, then safely retries", async () => {
-  const input = request([1, 2, 3]);
-  await accept(input);
-  const rows = await Promise.all(input.messages.map((m) => rowFor(m.id)));
-  const [g] = await fixture.central.groups();
-  await receive(g.group_id, rows[2]);
-  await receive(g.group_id, rows[0]);
-  await fixture.central.pool
-    .query(`CREATE FUNCTION fail_apply() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
-    IF NEW.source_version=3 AND NEW.applied_at IS NOT NULL THEN RAISE EXCEPTION 'business update failed'; END IF; RETURN NEW; END $$`);
-  await fixture.central.pool.query(
-    "CREATE TRIGGER fail_apply BEFORE UPDATE ON playground_received FOR EACH ROW EXECUTE FUNCTION fail_apply()",
+test("a failed business application rolls back the recovered inbox entry and progress together", async () => {
+  const [group] = await f.inbox.groups();
+  const events = [event(1), event(2), event(3)];
+  await f.inbox.receive(group.group_id, record(events[2]));
+  await f.inbox.receive(group.group_id, record(events[0]));
+  await f.inbox.pool.query(
+    `CREATE FUNCTION fail_apply() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.source_version=3 AND NEW.applied_at IS NOT NULL THEN RAISE EXCEPTION 'business update failed'; END IF; RETURN NEW; END $$`,
   );
-  await assert.rejects(receive(g.group_id, rows[1]), /business update failed/);
-  let state = await fixture.central.snapshot();
+  await f.inbox.pool.query(
+    "CREATE TRIGGER fail_apply BEFORE UPDATE ON consumer_inbox FOR EACH ROW EXECUTE FUNCTION fail_apply()",
+  );
+  await assert.rejects(
+    f.inbox.receive(group.group_id, record(events[1])),
+    /business update failed/,
+  );
+  let state = await snapshot();
   assert.equal(state.groups[0].received, 1);
   assert.equal(state.groups[0].buffered, 1);
   assert.equal(state.groups[0].streams[0].last_version, "1");
-  await fixture.central.pool.query(
-    "DROP TRIGGER fail_apply ON playground_received",
-  );
-  await receive(g.group_id, rows[1]);
-  assert.equal((await fixture.central.snapshot()).groups[0].received, 3);
+  await f.inbox.pool.query("DROP TRIGGER fail_apply ON consumer_inbox");
+  await f.inbox.receive(group.group_id, record(events[1]));
+  assert.equal((await snapshot()).groups[0].received, 3);
 });
-
-test("consumer validates the Kafka key and commits only after a gap is durably stored", async () => {
-  const r = request([3]);
-  await accept(r);
-  const row = await rowFor(r.messages[0].id);
-  const [g] = await fixture.central.groups();
-  let options, committed;
-  const fake = {
-    events: { GROUP_JOIN: "join", CRASH: "crash" },
-    on: () => {},
-    connect: async () => {},
-    subscribe: async () => {},
-    run: async (o) => {
-      options = o;
-    },
+test("Kafka offsets advance only after durable receipt, retain 64-bit precision and do not advance after invalid input or database failure", async () => {
+  const [group] = await f.inbox.groups();
+  const message = record(event(3), "9007199254740993").message;
+  let committed;
+  const client = {
     commitOffsets: async (offsets) => {
-      assert.equal((await fixture.central.snapshot()).groups[0].buffered, 1);
+      assert.equal((await snapshot()).groups[0].buffered, 1);
       committed = offsets[0].offset;
     },
-    stop: async () => {},
-    disconnect: async () => {},
-  };
-  fixture.runtime = new MessageRuntime(fixture.central, {
-    clientFactory: () => ({ consumer: () => fake }),
-  });
-  const group = { ...g, client: null };
-  fixture.runtime.groups.set(g.group_id, group);
-  await fixture.runtime.connectGroup(group);
-  const message = {
-    offset: "9007199254740993",
-    key: Buffer.from(fixture.central.key(row)),
-    value: Buffer.from(JSON.stringify(fixture.central.payload(row))),
   };
   const batch = {
-    batch: { topic: fixture.central.topic, partition: 0, messages: [message] },
+    batch: { topic: f.inbox.topic, partition: 0, messages: [message] },
     isRunning: () => true,
     isStale: () => false,
     resolveOffset: () => {},
     heartbeat: async () => {},
   };
-  await options.eachBatch(batch);
+  await applyBatch(f.inbox, client, group, () => false, batch);
   assert.equal(committed, "9007199254740994");
-  message.key = Buffer.from("wrong-key");
   committed = undefined;
-  await assert.rejects(options.eachBatch(batch), /ordering key/);
+  message.key = Buffer.from("wrong-key");
+  await assert.rejects(
+    applyBatch(f.inbox, client, group, () => false, batch),
+    /ordering key/,
+  );
   assert.equal(committed, undefined);
+  message.key = record(event(3)).message.key;
+  const original = f.inbox.receive.bind(f.inbox);
+  f.inbox.receive = async () => {
+    throw new Error("database down");
+  };
+  await assert.rejects(
+    applyBatch(f.inbox, client, group, () => false, batch),
+    /database down/,
+  );
+  assert.equal(committed, undefined);
+  f.inbox.receive = original;
 });
-
-test("versions retain 64-bit precision and tenants/applications have independent sequences", async () => {
-  await fixture.local.pool.query(
-    "INSERT INTO app_streams(application_id,tenant_id,encounter_id,last_version) VALUES($1,$2,$3,$4)",
-    [
-      fixture.local.applicationId,
-      a.tenant_id,
-      a.encounter_id,
-      "9007199254740992",
-    ],
+test("consumer versions retain 64-bit precision and source/tenant identities have independent progress", async () => {
+  const [group] = await f.inbox.groups();
+  const key = orderingKey(identity.application_id, identity);
+  await f.inbox.pool.query(
+    "INSERT INTO consumer_streams(topic,group_id,ordering_key,last_version) VALUES($1,$2,$3,$4)",
+    [f.inbox.topic, group.group_id, key, "9007199254740992"],
   );
-  const saved = await fixture.local.enqueue(1, randomUUID(), a);
-  assert.equal(saved.first_version, "9007199254740993");
-  const queued = await fixture.local.next();
-  await accept(queued.payload);
-  await fixture.central.pool.query(
-    "UPDATE playground_streams SET published_version=$1 WHERE ordering_key=$2",
-    ["9007199254740992", queued.ordering_key],
+  await f.inbox.receive(group.group_id, record(event("9007199254740993")));
+  await f.inbox.receive(
+    group.group_id,
+    record(event(1, { application_id: "other-source" })),
   );
-  const row = await fixture.central.next();
-  assert.equal(fixture.central.payload(row).version, "9007199254740993");
-  await fixture.central.sent(row.event_id, { partition: 0, baseOffset: "0" });
-  const [g] = await fixture.central.groups();
-  await fixture.central.pool.query(
-    "INSERT INTO playground_consumer_streams(topic,group_id,ordering_key,last_version) VALUES($1,$2,$3,$4)",
-    [
-      fixture.central.topic,
-      g.group_id,
-      queued.ordering_key,
-      "9007199254740992",
-    ],
+  await f.inbox.receive(
+    group.group_id,
+    record(event(1, { tenant_id: "other-customer" })),
   );
-  await receive(g.group_id, row);
+  const streams = (await snapshot()).groups[0].streams;
+  assert.equal(streams.length, 3);
   assert.equal(
-    (await fixture.central.snapshot()).groups[0].streams[0].last_version,
+    streams.find((s) => s.ordering_key === key).last_version,
     "9007199254740993",
   );
-  await accept(request([1], a, "other-app"));
-  await accept(request([1], { ...a, tenant_id: "other-customer" }));
-  assert.equal((await fixture.central.snapshot()).ordering.length, 3);
-  assert.notEqual(orderingKey("other-app", a), queued.ordering_key);
 });

@@ -25,7 +25,7 @@ export function decodeMessage(
     throw new Error(
       "Unexpected message in the learning topic; processing stopped without advancing the offset.",
     );
-  const fields = orderedFields(parsed, { legacy: true });
+  const fields = orderedFields(parsed);
   if (
     fields &&
     (typeof parsed.application_id !== "string" ||

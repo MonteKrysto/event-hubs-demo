@@ -1,30 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { AppSender } from "../../dist/server/producer/outbox-sender.js";
+import { EventEmitter } from "node:events";
+import { OutboxPublisher } from "../../dist/server/producer/outbox-publisher.js";
 import { SnapshotFeed } from "../../dist/server/infrastructure/http/snapshot-feed.js";
 import { SseChannel } from "../../dist/server/infrastructure/http/sse.js";
-import { EventEmitter } from "node:events";
-
-const payload = {
-  application_id: "example",
-  request_id: "10000000-0000-4000-8000-000000000001",
-  messages: [
-    {
-      id: "20000000-0000-4000-8000-000000000001",
-      text: "one",
-      tenant_id: "customer",
-      encounter_id: "encounter",
-      version: "1",
-    },
-  ],
-};
-const ack = {
-  request_id: payload.request_id,
-  accepted: 1,
-  newly_saved: 1,
-  duplicate: false,
-  status: "accepted",
-};
 function deferred() {
   let resolve;
   const promise = new Promise((r) => {
@@ -38,81 +17,81 @@ function outbox() {
   const calls = [];
   return {
     calls,
-    claimSender: async () => {},
+    topic: "demo-messages",
     releaseSender: () => calls.push("released"),
     enabled: async () => true,
     setEnabled: async () => {},
-    next: async () =>
+    resetPublicationRetries: async () => {},
+    nextPublication: async () =>
       pending && due
         ? {
-            request_id: payload.request_id,
-            ordering_key: "key",
-            payload,
-            message_count: 1,
+            event_id: "20000000-0000-4000-8000-000000000001",
+            application_id: "example",
+            sequence: "1",
+            body: "one",
+            created_at: "2026-10-01T00:00:00Z",
+            ordering_key: null,
+            broker_payload: null,
           }
         : null,
-    attempt: async () => calls.push("attempt"),
-    handedOff: async () => {
-      calls.push("handed off");
+    publicationAttempt: async () => calls.push("attempt"),
+    published: async () => {
+      calls.push("published");
       pending = false;
     },
-    failed: async () => {
+    publicationFailed: async () => {
       calls.push("failed");
       due = false;
     },
   };
 }
-
-test("a worker can be tested without PostgreSQL and never hands off before a matching durable acceptance", async () => {
+const ack = [{ topicName: "demo-messages", partition: 0, baseOffset: "1" }];
+function publisher(store, send) {
+  return new OutboxPublisher(store, () => ({
+    producer: () => ({
+      connect: async () => {},
+      send,
+      disconnect: async () => store.calls.push("disconnected"),
+    }),
+  }));
+}
+test("publisher waits for a real broker acknowledgment before recording publication", async () => {
   const store = outbox(),
     entered = deferred(),
     reply = deferred();
-  const sender = new AppSender(store, {
-    submit: async (request) => {
-      assert.deepEqual(request, payload);
-      entered.resolve();
-      return reply.promise;
-    },
+  const worker = publisher(store, async () => {
+    entered.resolve();
+    return reply.promise;
   });
-  const running = sender.pump();
+  const pumping = worker.pump();
   await entered.promise;
   assert.deepEqual(store.calls, ["attempt"]);
   reply.resolve(ack);
-  await running;
-  assert.deepEqual(store.calls, ["attempt", "handed off"]);
-  await sender.stop();
+  await pumping;
+  assert.deepEqual(store.calls, ["attempt", "published"]);
+  await worker.stop();
 });
-
-test("a mismatched intake acknowledgment keeps local responsibility instead of reporting success", async () => {
-  const store = outbox();
-  const sender = new AppSender(store, {
-    submit: async () => ({ ...ack, request_id: "another-request" }),
-  });
-  await sender.pump();
-  assert.deepEqual(store.calls, ["attempt", "failed"]);
-  assert.match(sender.status.error, /did not confirm/);
-  await sender.stop();
-});
-
-test("stopping a sender waits for its in-flight save before releasing ownership", async () => {
+test("stopping the publisher drains an in-flight send and acknowledgment before disconnecting and releasing ownership", async () => {
   const store = outbox(),
     entered = deferred(),
     reply = deferred();
-  const sender = new AppSender(store, {
-    submit: async () => {
-      entered.resolve();
-      return reply.promise;
-    },
+  const worker = publisher(store, async () => {
+    entered.resolve();
+    return reply.promise;
   });
-  const running = sender.pump();
+  const pumping = worker.pump();
   await entered.promise;
-  const stopping = sender.stop();
+  const stopping = worker.stop();
   assert(!store.calls.includes("released"));
   reply.resolve(ack);
-  await Promise.all([running, stopping]);
-  assert.deepEqual(store.calls, ["attempt", "handed off", "released"]);
+  await Promise.all([pumping, stopping]);
+  assert.deepEqual(store.calls, [
+    "attempt",
+    "published",
+    "disconnected",
+    "released",
+  ]);
 });
-
 test("concurrent status requests share one read and recover monotonically after a failed refresh", async (t) => {
   const gate = deferred();
   let loads = 0,
@@ -169,32 +148,32 @@ test("a slow browser is disconnected without preventing other browsers from rece
   assert.equal(healthy.ended, true);
 });
 
-test("repository settings honor explicit overrides and keep the application schema independent", async (t) => {
+test("repository options honor explicit pool overrides while producer schema stays independent", async (t) => {
   const { AppStore } = await import(
     "../../dist/server/producer/postgres/store.js"
   );
-  const { History } = await import(
-    "../../dist/server/authorization/postgres/history.js"
+  const { ConsumerStore } = await import(
+    "../../dist/server/consumer/postgres/store.js"
   );
   const previous = process.env.DB_SCHEMA;
-  process.env.DB_SCHEMA = "history_default";
-  const local = new AppStore({
+  process.env.DB_SCHEMA = "test_default";
+  const source = new AppStore({
     connectionString: "postgresql://localhost/unused",
     max: 3,
   });
-  const history = new History({
+  const inbox = new ConsumerStore({
     connectionString: "postgresql://localhost/unused",
-    schema: "custom_history",
+    schema: "custom_consumer",
     max: 2,
   });
   t.after(async () => {
     if (previous === undefined) delete process.env.DB_SCHEMA;
     else process.env.DB_SCHEMA = previous;
-    await local.close();
-    await history.close();
+    await source.close();
+    await inbox.close();
   });
-  assert.equal(local.schema, "public");
-  assert.equal(local.pool.options.max, 3);
-  assert.equal(history.schema, "custom_history");
-  assert.equal(history.pool.options.max, 2);
+  assert.equal(source.schema, "public");
+  assert.equal(source.pool.options.max, 3);
+  assert.equal(inbox.schema, "custom_consumer");
+  assert.equal(inbox.pool.options.max, 2);
 });

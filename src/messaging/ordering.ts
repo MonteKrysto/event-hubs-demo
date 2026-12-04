@@ -7,7 +7,6 @@ export const DEFAULT_ENCOUNTER: Encounter = {
 const identifier = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$/;
 export const invalid = (message: string, status = 400) =>
   new AppError(message, status);
-export { isRecord } from "../shared/validation.js";
 import { isRecord } from "../shared/validation.js";
 export function encounter(input: unknown = DEFAULT_ENCOUNTER): Encounter {
   if (
@@ -22,11 +21,9 @@ export function encounter(input: unknown = DEFAULT_ENCOUNTER): Encounter {
 }
 export function orderedFields(
   message: unknown,
-  { legacy = false } = {},
 ): (Encounter & { version: string }) | null {
   if (!isRecord(message)) throw invalid("Provide a message object.");
   if (
-    legacy &&
     ["tenant_id", "encounter_id", "version"].every(
       (field) => message[field] === undefined,
     )

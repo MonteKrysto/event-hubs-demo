@@ -1,7 +1,5 @@
 import { Kafka, logLevel } from "kafkajs";
 
-export const TOPIC = process.env.EVENTHUB_NAME || "prior-authorization";
-
 export function kafka(clientId = "fiber-local-demo", retries = 6) {
   const protocol = process.env.KAFKA_SECURITY_PROTOCOL || "SASL_PLAINTEXT";
   if (!["SASL_PLAINTEXT", "SASL_SSL"].includes(protocol))

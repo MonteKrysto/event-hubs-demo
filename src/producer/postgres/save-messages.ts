@@ -1,8 +1,7 @@
 import type { PoolClient } from "pg";
 import { randomUUID } from "node:crypto";
-import type { Encounter, IntakeRequest } from "../../messaging/contracts.js";
-import type { OutboxBatch, SaveResult } from "../ports.js";
-import { demoRequest } from "../../messaging/demo-request.js";
+import type { Encounter, OutboxPayload } from "../../messaging/contracts.js";
+import type { SavedBatch, SaveResult } from "../ports.js";
 import { encounter, orderingKey, invalid } from "../../messaging/ordering.js";
 import type { AppStore } from "./store.js";
 export async function enqueue(
@@ -18,10 +17,11 @@ export async function enqueue(
     )
   )
     throw invalid("Provide a UUID request_id.");
+  if (![1, 100].includes(count)) throw invalid("Choose 1 or 100 messages.");
   const target = encounter(identity),
     key = orderingKey(store.applicationId, target);
-  const payload: IntakeRequest = {
-    ...demoRequest(count),
+  const payload: OutboxPayload = {
+    messages: [],
     application_id: store.applicationId,
     request_id: requestId.toLowerCase(),
   };
@@ -39,8 +39,8 @@ export async function enqueue(
         count,
       ),
       first = BigInt(last) - BigInt(count) + 1n;
-    payload.messages = payload.messages.map((message, index) => ({
-      ...message,
+    payload.messages = Array.from({ length: count }, (_, index) => ({
+      id: randomUUID(),
       ...target,
       version: String(first + BigInt(index)),
       text: `Update ${first + BigInt(index)} for ${target.encounter_id}`,
@@ -57,12 +57,12 @@ export async function enqueue(
 }
 async function existingSave(
   client: PoolClient,
-  payload: IntakeRequest,
+  payload: OutboxPayload,
   count: number,
   key: string,
 ): Promise<SaveResult | null> {
   const existing = (
-    await client.query<OutboxBatch>(
+    await client.query<SavedBatch>(
       "SELECT * FROM app_outbox WHERE request_id=$1",
       [payload.request_id],
     )
@@ -105,7 +105,7 @@ async function allocateVersions(
 }
 async function saveRecords(
   client: PoolClient,
-  payload: IntakeRequest,
+  payload: OutboxPayload,
   key: string,
   first: string,
   last: string,

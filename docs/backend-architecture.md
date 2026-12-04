@@ -1,155 +1,98 @@
 # Backend architecture
 
-The backend is a modular Node.js application written in strict TypeScript. Express handles HTTP; small workers handle local outbox delivery and Kafka publication/consumption. One repository builds several process entrypoints. Feature boundaries provide room to grow without introducing an independent service for every function.
+Start with [the architecture in plain English](architecture-in-plain-english.md) or [the code walkthrough](send-one-message-code-walkthrough.md).
 
-The existing message contract, databases, duplicate protection, encounter ordering, and original authorization example are preserved. This restructuring provides maintainable application boundaries; it does not add distributed worker coordination or make the demo production-ready by itself.
+This is a modular Node.js/Express backend in strict TypeScript. The current path is **local transactional outbox → Event Hubs Kafka → independent consumer groups**. There is no central acceptance service or staging database in the publication path.
 
-## Process entrypoints
+## Entry points
 
-Files under `src/apps/` assemble dependencies, start processes, and arrange shutdown. Importable feature modules do not open listening ports or automatically start workers.
-
-| Entrypoint | Compose service or command | Responsibility |
+| File | Process | Responsibility |
 | --- | --- | --- |
-| `apps/producer.ts` | `web` | Application database, local outbox sender, playground HTTP API and SSE |
-| `apps/intake.ts` | `intake` | Central acceptance API and the demo's publisher/consumer workers |
-| `apps/migrate.ts` | `intake-migrate` | Guarded one-time import of earlier history |
-| `apps/cli.ts` | `app`, `sink` | Original authorization CLI and history receiver |
-| `apps/authorization.ts` | Optional original API | Retained authorization/webhook teaching example |
+| `src/apps/producer.ts` | `web` | Source database, direct Kafka publisher, frontend API, SSE |
+| `src/apps/consumer.ts` | `consumer` | Group readers, consumer database, monitoring/control API |
+| `src/apps/ready.ts` | Short-lived tool | Authenticated Kafka metadata readiness check |
 
-Compose runs emitted JavaScript from `dist/server/apps/`. PostgreSQL, Event Hubs, and Azurite remain infrastructure alongside these processes. React remains a separate frontend.
+The producer's startup dependencies are its database and Event Hubs. Consumer monitoring is a read/control dependency of the screen only. Its API has no event-ingestion route and its process creates no publisher.
 
 ## Source layout
 
 ```text
 src/
-  apps/                     Process composition and startup
-  messaging/                Message contracts, identity, ordering, decoding
+  apps/                         Process composition and shutdown
+  messaging/                    Event/outbox types, ordering keys, decoding
   producer/
-    ports.ts                Application/outbox repository and intake interfaces
-    outbox-sender.ts         Durable HTTP handoff worker
-    intake-client.ts        Internal HTTP client adapter
-    postgres/               Local business/outbox transactions and queries
-  intake/
-    validation.ts           Normalize and validate incoming requests
-    ports.ts                Acceptance and health-check interface
-    http/                   Express API and response handling
-    postgres/               Atomic acceptance, publication, inbox, snapshots
-    migration/              Read, copy, and guard earlier history
+    ports.ts                    Application saves and pause control contracts
+    publication-ports.ts        Durable publication repository interface
+    publication-message.ts      Stable broker payload and key
+    outbox-publisher.ts         Direct Kafka send/retry lifecycle
+    postgres/
+      store.ts                  Application store facade and ownership lock
+      controls.ts               Durable producer pause setting
+      save-messages.ts          Business records + immutable batch + allocated versions
+      publication.ts            Event selection, broker ack transaction, backoff
+      publication-snapshot.ts   Producer progress queries
+  consumer/
+    ports.ts                    Monitor contract
+    runtime.ts                  Consumer-only lifecycle and serialized controls
+    client.ts                   Monitor HTTP client; never transports events
+    http/app.ts                 Authenticated observation and pause API
+    postgres/
+      store.ts                  Consumer-only repository and ownership lock
+      inbox.ts                  Durable receipt and contiguous application
+      snapshot.ts               Inbox-based group progress
   delivery/
-    ports.ts                Repository and Kafka client interfaces
-    publisher.ts            Broker publication and acknowledgments
-    consumers.ts            Consumer-group lifecycle
-    batch.ts                Save-before-offset processing
-    runtime.ts              Worker coordination and pause controls
+    ports.ts                    Narrow Kafka client and consumer repository contracts
+    consumers.ts                Group connections and batch callbacks
+    batch.ts                    Save-before-offset processing
   playground/
-    snapshot.ts             Merge local and central state, including outages
-    http/                   Browser API composition and routes
-  authorization/
-    domain/                 Authorization validation and claim interpretation
-    postgres/               Original history, quarantine, and Flow queries
-    demo/                   Scenario, evidence, publication, and review slices
-    integration/            Vendor simulator, webhook receiver, API recovery
-    transport/              Original authorization producer and receiver
-    http/                   Original teaching API
-    cli/                    CLI parsing and command workflows
-    contracts.ts            Authorization contracts also used by the frontend
-  infrastructure/
-    postgres/               Connection pools and transaction lifecycle
-    kafka/                  KafkaJS configuration, readiness, health checks
-    http/                   Input checks, security, SSE, snapshot feeds, shutdown
-  shared/                   Assets, errors, and basic value guards
+    snapshot.ts                 Source progress + optional consumer observation
+    http/                       Browser routes, assets, SSE
+  infrastructure/               PostgreSQL, Kafka settings, HTTP/SSE lifecycle
+  shared/                       Assets, errors, topic config, basic validation
 ```
 
-Files are grouped by responsibility within a feature. An outbox operation belongs with the producer; a central inbox operation belongs with intake. A generic `services/` or `utils/` directory would obscure those ownership boundaries.
+Feature workers use interfaces rather than reaching into a database pool. `apps/` chooses concrete adapters. HTTP handlers validate untrusted data and translate requests/responses; Kafka decoding validates payloads and ordering keys before persistence.
 
-The authorization module is the retained teaching scenario. It is isolated from the simpler messaging demo; new messaging features do not need to depend on it. Small facade classes keep its public operations stable while scenario, publication, evidence, review, webhook, and recovery work live in separate modules.
+## Transaction boundaries
 
-## Dependency direction
+1. Source save commits business records, an immutable outgoing batch, and allocated encounter versions together.
+2. Broker acknowledgment recording commits per-event send metadata, the contiguous published cursor, and the completed-batch marker together, after Kafka replies.
+3. Consumer application commits its inbox and contiguous encounter progress before Kafka offsets advance.
 
-Applications assemble adapters and workers. The outbox sender depends on `OutboxRepository` and `IntakePort`. Kafka workers depend on `DeliveryRepository` and narrow Kafka client interfaces. A worker does not reach through a repository to its PostgreSQL pool.
+No transaction spans PostgreSQL and Kafka. Stable IDs/payloads, version checks, durable retries, and duplicate-safe inbox handling bridge that boundary. Partial batches resume their remaining events. Early versions can be stored durably without being applied until their missing predecessor arrives.
 
-The main interfaces are:
+## Storage and schema updates
 
-| Interface | What it separates |
-| --- | --- |
-| `OutboxRepository` | Handoff/retry policy from local PostgreSQL operations |
-| `ApplicationRepository` | Application saves and snapshots from Express routes |
-| `IntakePort` | The source application from the central HTTP implementation |
-| `AcceptanceRepository` | Central HTTP acceptance from database implementation |
-| `DeliveryRepository` | Publication/consumer lifecycles from durable state |
-| `KafkaFactory` | Worker behavior from concrete KafkaJS connections |
+`db/app-outbox.sql` defines only source records, batches, stream cursors, and pause settings. `db/consumer.sql` defines only consumer groups, inboxes, stream cursors, and the application-order sequence.
 
-Production adapters are selected explicitly in `apps/`. Unit tests can substitute lightweight in-memory adapters. Database integration tests use real PostgreSQL transactions instead of pretending a database commit succeeded.
+Both run under an initialization transaction and advisory lock. The consumer cleanup upgrades the earlier inbox tables, backfills explicit source application identity before deleting the retired queue, and preserves existing row IDs, payloads, offsets, application order, group IDs, and pause state. An unconfirmed old publishing backlog fails the transaction before cleanup. The producer cleanup refuses unfinished handoff migration before removing obsolete columns. Cleanup is safe to repeat.
 
-HTTP handlers translate requests and responses. Request data starts as untrusted input and is checked at HTTP/domain boundaries. Kafka payload decoding checks identity, version, and key before persistence. TypeScript does not replace runtime validation.
+Existing canonical historical broker payloads remain in source records because retrying those events must preserve their content. The consumer database's existing physical name (`event_intake`) and volume are retained to preserve active data; its code is a consumer-only repository.
 
-Cross-cutting infrastructure can depend on shared primitives and message types, but not feature implementations. Domain rules do not import HTTP or PostgreSQL adapters. Features cannot import process entrypoints.
+## Checks and tests
 
-## Transactions and ordering
+`npm run check` checks server/frontend types and architecture rules. `npm run build` also compiles both applications. Docker executes emitted JavaScript under `dist/server/`; the compiler and frontend build libraries are absent from runtime dependencies.
 
-Repository operations preserve the original commit boundaries:
+The AST checker enforces 250 lines per backend module, 150 per class, and 80 per function body, including callbacks. It rejects explicit `any`, suppression comments, forbidden dependency directions, and modules unreachable from the three entrypoints. These checks support meaningful responsibility boundaries rather than arbitrary file splitting. Its API is tied to the pinned TypeScript compiler.
 
-1. The producer commits its business records, consecutive encounter versions, and immutable outbox payload together.
-2. Central intake commits request deduplication and all accepted events before acknowledging the handoff.
-3. Central publication records the broker acknowledgment and published-version cursor together.
-4. Each consumer commits its inbox and contiguous processing progress before advancing Kafka offsets.
+Tests are grouped under `tests/unit`, `tests/integration`, and `tests/acceptance`. Unit tests cover worker acknowledgment/shutdown behavior, SSE handling, and scoped Kafka logging. PostgreSQL tests cover atomic save/rollback, retries, partial batches, duplicate delivery, gaps, offset safety, and data-preserving cleanup. The real Kafka exercise uses isolated source identities, schemas, topic, and group IDs.
 
-There is no transaction spanning the application database, central database, and Event Hubs. Stable IDs, ordering keys, version checks, durable retries, and deduplication bridge those boundaries. Splitting an implementation into helpers must not split its transaction.
-
-The central inbox stores an early version durably while withholding its processing. The missing predecessor releases the contiguous sequence. The ordering guarantee is per application, tenant, and encounter; it is not a total order across the system.
-
-## Size and type checks
-
-`npm run check` checks backend types, architecture rules, and frontend types. `npm run build` runs the architecture checks and compiles both applications. `make check-code` performs the checked container build without requiring host Node.js.
-
-The architecture check uses the compiler AST and enforces these limits for backend source:
-
-- 250 lines per module.
-- 150 lines per class.
-- 80 lines per function body, including nested callbacks and methods.
-- No explicit `any` or TypeScript suppression comments.
-- No forbidden dependency directions.
-
-These are regression guardrails. Split by a meaningful responsibility rather than creating arbitrary numbered files to satisfy a count. The check uses the API of the pinned TypeScript compiler; review that tooling when upgrading TypeScript.
-
-`tsconfig.server.json` enables strict checking, unused-code checks, source maps, and `noEmitOnError`. Backend output is cleaned before a full build so renamed or deleted modules cannot survive as stale JavaScript.
-
-## Tests
-
-```text
-tests/
-  unit/          Pure rules, worker ports, HTTP feed behavior, logging checks
-  integration/   PostgreSQL transactions and actual local HTTP endpoints
-  acceptance/    Real Event Hubs traffic on isolated test topics/groups
-  helpers/       Per-test database fixtures and shared setup
-```
-
-The Node test runner exercises the compiled backend that Docker deploys. Test harnesses remain JavaScript; backend application code is TypeScript. Existing tests cover rollback, lost acknowledgments, duplicate IDs, ordering gaps, concurrent saves, consumer offset safety, and webhook/API recovery. Focused worker tests require no database or Kafka connection.
+`TEST_DATABASE_URL` is required by integration fixtures. Compose supplies a dedicated `demo_tests` database in a temporary `test-db` container, separate from application storage. Tests create and remove uniquely named schemas there. No test starts the retired database or authorization receiver.
 
 ```sh
-make test-unit       # No running infrastructure required
-make test            # Unit tests and PostgreSQL/HTTP integration tests
-make test-ordering   # Producer and consumer ordering cases
-make test-messaging  # Real Kafka delivery, pauses, replay, ordering
-make test-acceptance # Original authorization transport and Flow exercise
+make check-code
+make test-unit
+make test
+make test-ordering
+make test-messaging
 ```
 
-For development with Node.js 24 or newer and dependencies installed:
+The README lists host development settings and database connections. Tests execute compiled backend code, keeping test and deployment behavior aligned.
 
-```sh
-npm run check
-npm test
-npm run build
-```
+## Scaling boundaries
 
-Database integration tests require `DATABASE_URL`; for the default local demo use `postgresql://fiber:fiber-local-only@localhost:55432/fiber`. Avoid pointing test commands at a production database. They create and remove isolated test schemas.
+Direct publication removes a shared ingestion API and staging database. Each application publisher reuses a Kafka connection against its own outbox. The demo permits one publisher owner per application/schema and one consumer runtime owner per database/topic via advisory locks. It demonstrates independent groups, not multiple members balancing one group.
 
-For a host development loop, run `npm run watch:server` in one terminal and `npm run watch:producer` in another after an initial `npm run build:server`. Configure `APP_DATABASE_URL`, `INTAKE_BASE_URL`, and `INTAKE_API_KEY` for the local services. `make web` remains the complete container-based workflow.
+Production scale-out still needs safe ownership/sharding and connection-loss fencing, efficient batching, bounded retention/cleanup, durable operational controls, tenant authorization, permanent-failure handling, and gap/bootstrap policies. Monitor broker capacity, partition distribution, consumer lag, source backlog age, and database capacity.
 
-## Scaling this structure
-
-HTTP composition, repository operations, publisher behavior, and consumer lifecycles can evolve independently. New features should keep their public contracts small, accept dependencies explicitly, and place database operations inside the owning feature's transaction boundary.
-
-The demo currently runs central HTTP and workers in one process and permits one worker owner per topic/database through an advisory lock. Starting more identical intake containers is not a scale-out strategy. Production scale-out needs separate worker deployment, durable control/status reporting, safe leasing or partition ownership, bounded queues, retention/recovery policy, and appropriate per-key concurrency. The module boundaries make that work possible without embedding those concerns in Express routes.
-
-A future SDK can reuse the message contracts and ordering rules, but should expose deliberate, versioned public APIs rather than exporting database adapters or demo controls. The current HTTP client is an internal adapter, not a published SDK.
+A future SDK should expose versioned event contracts and transaction hooks rather than demo switches or database tables. An optional database adapter should participate in the application's own business transaction.

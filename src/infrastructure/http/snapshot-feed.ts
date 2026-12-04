@@ -43,8 +43,10 @@ export class SnapshotFeed<T, V> {
       });
     await this.read().catch(() => {});
   }
-  close(): void {
+  async close(): Promise<void> {
     clearInterval(this.timer);
     this.channel.close();
+    // A database snapshot already in progress must finish before its pool/schema is closed.
+    await this.running?.catch(() => {});
   }
 }

@@ -21,6 +21,7 @@ const root = resolve("src"),
   violations = [];
 const limits = { module: 250, function: 80, class: 150 };
 let modules = 0;
+const imports = new Map();
 try {
   const snapshot = api.updateSnapshot({
     openProjects: ["tsconfig.server.json"],
@@ -32,6 +33,8 @@ try {
       name = relative(root, path),
       text = file.text;
     modules++;
+    const dependencies = [];
+    imports.set(path, dependencies);
     const fail = (node, message) =>
       violations.push(
         `${name}:${file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1}: ${message}`,
@@ -78,14 +81,19 @@ try {
         const dependency = node.moduleSpecifier.text,
           typeOnly = node.isTypeOnly || node.importClause?.isTypeOnly;
         if (dependency.startsWith(".")) {
-          const target = relative(root, resolve(dirname(path), dependency));
+          const resolved = resolve(dirname(path), dependency).replace(
+            /\.js$/,
+            ".ts",
+          );
+          dependencies.push(resolved);
+          const target = relative(root, resolved);
           if (!name.startsWith("apps/") && target.startsWith("apps/"))
             fail(node, "feature modules cannot import process entrypoints");
           if (
             name.startsWith("infrastructure/") &&
             !target.startsWith("infrastructure/") &&
             !target.startsWith("shared/") &&
-            !(typeOnly && target === "messaging/contracts.js")
+            !(typeOnly && target === "messaging/contracts.ts")
           )
             fail(
               node,
@@ -93,7 +101,7 @@ try {
             );
           if (
             (name.startsWith("delivery/") ||
-              name === "producer/outbox-sender.ts") &&
+              name === "producer/outbox-publisher.ts") &&
             (target.startsWith("infrastructure/") ||
               target.includes("/postgres/"))
           )
@@ -120,6 +128,19 @@ try {
     }
     visit(file);
   }
+  const reached = new Set();
+  function visitImports(path) {
+    if (reached.has(path)) return;
+    reached.add(path);
+    for (const dependency of imports.get(path) || []) visitImports(dependency);
+  }
+  for (const entry of ["apps/producer.ts", "apps/consumer.ts", "apps/ready.ts"])
+    visitImports(resolve(root, entry));
+  for (const path of imports.keys())
+    if (!reached.has(path))
+      violations.push(
+        `${relative(root, path)}: module is unreachable from application entrypoints`,
+      );
   snapshot.dispose();
 } finally {
   api.close();

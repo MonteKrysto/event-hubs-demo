@@ -7,32 +7,31 @@ import {
 } from "../../infrastructure/postgres/database.js";
 import { assetUrl } from "../../shared/assets.js";
 import type { Encounter } from "../../messaging/contracts.js";
-import type {
-  SaveResult,
-  LocalSnapshot,
-  OutboxBatch,
-  ApplicationRepository,
-} from "../ports.js";
+import type { SaveResult, ApplicationRepository } from "../ports.js";
 import { enqueue } from "./save-messages.js";
+import { enabled, setEnabled } from "./controls.js";
+import { MESSAGE_TOPIC } from "../../shared/topic.js";
+import type { BrokerAck } from "../../messaging/contracts.js";
 import {
-  enabled,
-  setEnabled,
-  next,
-  attempt,
-  handedOff,
-  failed,
-} from "./outbox.js";
-import { snapshot } from "./snapshot.js";
+  nextPublication,
+  publicationAttempt,
+  published,
+  publicationFailed,
+  resetPublicationRetries,
+} from "./publication.js";
+import { publicationSnapshot } from "./publication-snapshot.js";
 
 export class AppStore extends Database implements ApplicationRepository {
   readonly applicationId: string;
+  readonly topic: string;
   private senderLock: pg.PoolClient | null = null;
   constructor({
     connectionString = process.env.APP_DATABASE_URL,
     applicationId = process.env.APPLICATION_ID || "demo-producer",
     schema = "public",
+    topic = MESSAGE_TOPIC,
     ...options
-  }: DatabaseOptions & { applicationId?: string } = {}) {
+  }: DatabaseOptions & { applicationId?: string; topic?: string } = {}) {
     if (!connectionString)
       throw new Error(
         "Set APP_DATABASE_URL for the producer application database.",
@@ -41,6 +40,7 @@ export class AppStore extends Database implements ApplicationRepository {
       throw new Error("Invalid application ID.");
     super({ max: 6, ...options, schema, connectionString });
     this.applicationId = applicationId;
+    this.topic = topic;
   }
   async init(): Promise<this> {
     await this.initialize(
@@ -85,20 +85,23 @@ export class AppStore extends Database implements ApplicationRepository {
   setEnabled(value: boolean): Promise<void> {
     return setEnabled(this, value);
   }
-  next(): Promise<OutboxBatch | null> {
-    return next(this);
+  nextPublication() {
+    return nextPublication(this);
   }
-  attempt(id: string): Promise<void> {
-    return attempt(this, id);
+  publicationAttempt(id: string) {
+    return publicationAttempt(this, id);
   }
-  handedOff(id: string): Promise<void> {
-    return handedOff(this, id);
+  published(id: string, ack: BrokerAck) {
+    return published(this, id, ack);
   }
-  failed(id: string, error: unknown): Promise<void> {
-    return failed(this, id, error);
+  publicationFailed(id: string, error: unknown) {
+    return publicationFailed(this, id, error);
   }
-  snapshot(): Promise<LocalSnapshot> {
-    return snapshot(this);
+  resetPublicationRetries() {
+    return resetPublicationRetries(this);
+  }
+  publicationSnapshot() {
+    return publicationSnapshot(this);
   }
   override async close(): Promise<void> {
     this.releaseSender();

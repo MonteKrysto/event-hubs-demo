@@ -1,11 +1,11 @@
 import type { EachBatchPayload } from "kafkajs";
 import type {
   ConsumerClient,
-  DeliveryRepository,
+  ConsumerRepository,
   GroupState,
 } from "./ports.js";
 export async function applyBatch(
-  store: DeliveryRepository,
+  store: ConsumerRepository,
   client: ConsumerClient,
   state: GroupState,
   stopping: () => boolean,

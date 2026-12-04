@@ -1,10 +1,10 @@
-import type { DeliveryRepository, GroupState, KafkaFactory } from "./ports.js";
+import type { ConsumerRepository, GroupState, KafkaFactory } from "./ports.js";
 import { errorMessage } from "../shared/errors.js";
 import { applyBatch } from "./batch.js";
 export class ConsumerGroups {
   readonly groups = new Map<string, GroupState>();
   constructor(
-    private readonly store: DeliveryRepository,
+    private readonly store: ConsumerRepository,
     private readonly clients: KafkaFactory,
     private readonly stopping: () => boolean,
     private readonly retryMs: number,

@@ -1,7 +1,8 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { kafka, TOPIC } from "./client.js";
+import { kafka } from "./client.js";
+import { MESSAGE_TOPIC } from "../../shared/topic.js";
 import { errorMessage } from "../../shared/errors.js";
-export async function waitReady(timeout = 90000, topic = TOPIC) {
+export async function waitReady(timeout = 90000, topic = MESSAGE_TOPIC) {
   const deadline = Date.now() + timeout;
   let lastError;
   while (Date.now() < deadline) {

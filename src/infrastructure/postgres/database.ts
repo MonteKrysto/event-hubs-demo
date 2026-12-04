@@ -5,7 +5,6 @@ export type DatabaseOptions = {
   schema?: string;
   max?: number;
 };
-export type Queryable = Pick<pg.PoolClient, "query">;
 export class Database {
   readonly schema: string;
   readonly pool: pg.Pool;
@@ -29,11 +28,10 @@ export class Database {
   }
   async transaction<T>(
     work: (client: pg.PoolClient) => Promise<T>,
-    begin = "BEGIN",
   ): Promise<T> {
     const client = await this.pool.connect();
     try {
-      await client.query(begin);
+      await client.query("BEGIN");
       const result = await work(client);
       await client.query("COMMIT");
       return result;

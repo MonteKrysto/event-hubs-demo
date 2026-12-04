@@ -1,23 +1,16 @@
 export type Timestamp = string | Date;
 export type Encounter = { tenant_id: string; encounter_id: string };
-export type IntakeMessage = {
+export type OutboxMessage = {
   id: string;
   text: string;
   tenant_id?: string;
   encounter_id?: string;
   version?: string;
 };
-export type IntakeRequest = {
+export type OutboxPayload = {
   application_id: string;
   request_id: string;
-  messages: IntakeMessage[];
-};
-export type Acceptance = {
-  request_id: string;
-  accepted: number;
-  newly_saved: number;
-  duplicate: boolean;
-  status: "accepted";
+  messages: OutboxMessage[];
 };
 export type WorkerStatus = { status: string; error: string | null };
 export type BrokerAck = { partition: number; baseOffset: string };
@@ -45,16 +38,10 @@ export type MessageView = {
   sent_at?: Timestamp | null;
   partition_id?: number | null;
   kafka_offset?: string | null;
-  handed_off_at?: Timestamp | null;
-  stage?: "local" | "central" | "sent" | "handed_off";
-};
-export type MessageRow = MessageView & {
-  topic: string;
-  ordering_key: string | null;
-  sent_at: Timestamp | null;
-  next_attempt_at: Timestamp;
+  stage?: "local" | "sent";
 };
 export type ReceivedMessage = {
+  source_application_id?: string;
   id: string;
   event_id: string;
   payload: MessagePayload;
@@ -86,22 +73,12 @@ export type GroupSnapshot = GroupRow & {
   error?: string | null;
 };
 export type StreamSnapshot = Encounter & {
-  topic: string;
   application_id: string;
   ordering_key: string;
   published_version: string;
   expected_version: string;
   next_queued_version: string | null;
 };
-export type IntakeSnapshot = {
-  topic: string;
-  producer_enabled: boolean;
-  counts: { created: number; sent: number; queued: number };
-  messages: MessageRow[];
-  groups: GroupSnapshot[];
-  ordering: StreamSnapshot[];
-};
-export type RuntimeSnapshot = IntakeSnapshot & { producer: WorkerStatus };
 export type IncomingRecord = {
   topic: string;
   partition: number;

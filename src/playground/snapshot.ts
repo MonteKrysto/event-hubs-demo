@@ -1,115 +1,82 @@
+import type { ConsumerMonitor, ConsumerSnapshot } from "../consumer/ports.js";
 import type {
-  RuntimeSnapshot,
-  MessageView,
-  WorkerStatus,
-} from "../messaging/contracts.js";
-import type {
-  ApplicationRepository,
-  IntakePort,
-  LocalSnapshot,
-  SenderControl,
-} from "../producer/ports.js";
+  PublicationRepository,
+  PublicationSnapshot,
+} from "../producer/publication-ports.js";
+import type { SenderControl } from "../producer/ports.js";
 import { errorMessage } from "../shared/errors.js";
-export type PlaygroundOptions = {
-  localStore?: ApplicationRepository;
-  sender?: SenderControl;
+
+export type PlaygroundDependencies = {
+  store: PublicationRepository;
+  sender: SenderControl;
+  consumers: ConsumerMonitor;
 };
-export type PlaygroundView = Omit<RuntimeSnapshot, "messages"> & {
-  messages: MessageView[];
-  local?: Omit<LocalSnapshot, "messages">;
-  central?: {
+export class PlaygroundSnapshot {
+  private latest: ConsumerSnapshot | null = null;
+  private lastSeen: string | null = null;
+  constructor(private readonly dependencies: PlaygroundDependencies) {}
+  async read() {
+    const { store, sender, consumers } = this.dependencies;
+    const local = await store.publicationSnapshot();
+    let available = true,
+      error: string | null = null;
+    try {
+      const next = await consumers.snapshot();
+      if (next.topic !== store.topic)
+        throw new Error("Consumer monitor is observing a different topic.");
+      this.latest = next;
+      this.lastSeen = new Date().toISOString();
+    } catch (failure) {
+      available = false;
+      error = errorMessage(failure);
+    }
+    return assemble(local, sender, store.topic, this.latest, {
+      available,
+      error,
+      last_seen_at: this.lastSeen,
+    });
+  }
+}
+function assemble(
+  local: PublicationSnapshot,
+  sender: SenderControl,
+  topic: string,
+  remote: ConsumerSnapshot | null,
+  consumer: {
     available: boolean;
     error: string | null;
     last_seen_at: string | null;
-    producer_enabled: boolean;
-    producer: WorkerStatus;
+  },
+) {
+  return {
+    topic,
+    producer_enabled: local.enabled,
+    producer: sender.status,
+    counts: {
+      created: local.counts.created,
+      sent: local.counts.sent,
+      queued: local.counts.pending,
+    },
+    messages: local.messages,
+    ordering: local.ordering,
+    local: {
+      application_id: local.application_id,
+      counts: local.counts,
+      streams: local.streams,
+    },
+    consumer,
+    groups: (remote?.groups || []).map((group) => ({
+      ...group,
+      received: group.application_counts[local.application_id] || 0,
+      waiting: Math.max(
+        0,
+        local.counts.sent -
+          (group.application_counts[local.application_id] || 0),
+      ),
+      messages: group.messages.filter(
+        (message) => message.source_application_id === local.application_id,
+      ),
+    })),
+    storage: { mode: "direct-kafka", owner: local.application_id },
   };
-  storage?: { mode: string; owner: string };
-};
-const empty: RuntimeSnapshot = {
-  topic: "demo-messages",
-  counts: { created: 0, sent: 0, queued: 0 },
-  messages: [],
-  groups: [],
-  ordering: [],
-  producer_enabled: true,
-  producer: { status: "starting", error: null },
-};
-export class PlaygroundSnapshot {
-  private centralState: RuntimeSnapshot | undefined;
-  private centralSeen: string | null = null;
-  constructor(
-    private readonly intake: IntakePort,
-    private readonly options: PlaygroundOptions,
-  ) {}
-  async read(): Promise<PlaygroundView> {
-    const local = this.options.localStore
-      ? await this.options.localStore.snapshot()
-      : null;
-    let available = true,
-      centralError: string | null = null;
-    try {
-      this.centralState = await this.intake.snapshot();
-      this.centralSeen = new Date().toISOString();
-    } catch (error) {
-      if (!local) throw error;
-      available = false;
-      centralError = errorMessage(error);
-    }
-    const central = this.centralState || empty;
-    if (!local) return central;
-    const { messages, ...localState } = local;
-    return {
-      ...central,
-      messages: mergeMessages(central.messages, messages),
-      producer_enabled: local.enabled,
-      producer: this.options.sender?.status || central.producer,
-      local: localState,
-      central: {
-        available,
-        error: centralError,
-        last_seen_at: this.centralSeen,
-        producer_enabled: central.producer_enabled,
-        producer: central.producer,
-      },
-      storage: { mode: "local-and-central", owner: local.application_id },
-    };
-  }
-}
-export function mergeMessages(
-  central: MessageView[],
-  local: MessageView[],
-): MessageView[] {
-  const messages = new Map<string, MessageView>(
-    central.map((row) => [
-      row.event_id,
-      { ...row, stage: row.sent_at ? "sent" : "central" },
-    ]),
-  );
-  for (const row of local) {
-    const remote = messages.get(row.event_id);
-    messages.set(row.event_id, {
-      ...remote,
-      ...row,
-      sent_at: remote?.sent_at || null,
-      partition_id: remote?.partition_id ?? null,
-      kafka_offset: remote?.kafka_offset ?? null,
-      last_error: row.handed_off_at
-        ? remote?.last_error || null
-        : row.last_error,
-      stage: !row.handed_off_at
-        ? "local"
-        : remote?.sent_at
-          ? "sent"
-          : remote
-            ? "central"
-            : "handed_off",
-    });
-  }
-  return [...messages.values()]
-    .sort(
-      (a, b) =>
-        new Date(b.created_at).getTime() - new Date(a.created_at).getTime(),
-    )
-    .slice(0, 100);
 }

@@ -239,7 +239,7 @@ h1 > span {
 }
 .transport-strip {
   display: grid;
-  grid-template-columns: 1fr 28px 1fr 28px 1fr 28px 1fr;
+  grid-template-columns: 1fr 28px 1fr 28px 1fr;
   align-items: center;
   border: 1px solid #233653;
   padding: 24px 32px;
@@ -956,15 +956,6 @@ time {
   font: 0.8125rem/1.7 var(--mono);
   overflow-wrap: anywhere;
 }
-.central-control {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 16px;
-  margin-top: 18px;
-  padding-top: 16px;
-  border-top: 1px solid var(--line);
-}
 .encounter-control {
   display: grid;
   grid-template-columns: 1fr auto;
@@ -1030,19 +1021,7 @@ time {
 .action-area > .ordering-warning {
   margin: 16px 0 0;
 }
-.central-control > span {
-  display: grid;
-  gap: 5px;
-}
-.central-control strong {
-  font-size: 0.875rem;
-}
-.central-control small {
-  color: var(--muted);
-  font-size: 0.75rem;
-  line-height: 1.5;
-}
-.central-warning {
+.consumer-warning {
   color: #795514;
   background: #fff6df;
   border-color: #dfbf76;
@@ -1053,7 +1032,7 @@ time {
   }
   .transport-strip {
     padding: 23px;
-    grid-template-columns: 1fr 16px 1fr 16px 1fr 16px 1fr;
+    grid-template-columns: 1fr 16px 1fr 16px 1fr;
   }
   .transport-link {
     padding: 0 6px;

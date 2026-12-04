@@ -1,26 +1,25 @@
 {
   "UserConfig": {
-    "NamespaceConfig": [{
-      "Type": "EventHub",
-      "Name": "emulatorNs1",
-      "Entities": [{
-        "Name": "prior-authorization",
-        "PartitionCount": 2,
-        "ConsumerGroups": [{"Name": "r1dp-sink"}]
-      }, {
-        "Name": "prior-authorization-tests",
-        "PartitionCount": 2,
-        "ConsumerGroups": [{"Name": "r1dp-tests"}]
-      }, {
-        "Name": "demo-messages",
-        "PartitionCount": 2,
-        "ConsumerGroups": []
-      }, {
-        "Name": "demo-messages-tests",
-        "PartitionCount": 2,
-        "ConsumerGroups": []
-      }]
-    }],
-    "LoggingConfig": {"Type": "Console"}
+    "NamespaceConfig": [
+      {
+        "Type": "EventHub",
+        "Name": "emulatorNs1",
+        "Entities": [
+          {
+            "Name": "demo-messages",
+            "PartitionCount": 2,
+            "ConsumerGroups": []
+          },
+          {
+            "Name": "demo-messages-tests",
+            "PartitionCount": 2,
+            "ConsumerGroups": []
+          }
+        ]
+      }
+    ],
+    "LoggingConfig": {
+      "Type": "Console"
+    }
   }
 }

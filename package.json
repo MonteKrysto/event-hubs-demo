@@ -3,16 +3,16 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Local Humata → Event Hubs Kafka → PostgreSQL → Flow demo",
+  "description": "Direct Kafka Event Hubs demo with a transactional outbox and independent consumer groups",
   "engines": {
     "node": ">=24"
   },
   "scripts": {
     "postinstall": "node scripts/patch-kafkajs.js",
-    "start": "node --enable-source-maps dist/server/apps/cli.js",
+    "start": "node --enable-source-maps dist/server/apps/producer.js",
     "test": "npm run build:server && npm run test:compiled",
     "test:unit": "npm run build:server && npm run test:unit:compiled",
-    "test:acceptance": "node tests/acceptance/acceptance.js",
+    "test:acceptance": "node tests/acceptance/playground-acceptance.js",
     "web": "node --enable-source-maps dist/server/apps/producer.js",
     "dev:web": "vite --config web/vite.config.ts",
     "build:web": "tsc --noEmit -p web/tsconfig.json && vite build --config web/vite.config.ts",
@@ -21,33 +21,32 @@
     "build": "npm run check:architecture && npm run build:server && npm run build:web",
     "test:compiled": "node --test tests/unit/*.test.js tests/integration/*.test.js",
     "test:unit:compiled": "node --test tests/unit/*.test.js",
-    "intake": "node --enable-source-maps dist/server/apps/intake.js",
+    "consumer": "node --enable-source-maps dist/server/apps/consumer.js",
     "watch:server": "tsc --watch -p tsconfig.server.json",
     "watch:producer": "node --watch --enable-source-maps dist/server/apps/producer.js",
     "check:architecture": "node scripts/check-architecture.mjs",
     "check": "npm run check:server && npm run check:architecture && tsc --noEmit -p web/tsconfig.json",
-    "clean:server": "node scripts/clean-server.mjs"
+    "clean:server": "node scripts/clean-server.mjs",
+    "ready": "node --enable-source-maps dist/server/apps/ready.js"
   },
   "dependencies": {
+    "express": "5.3.0",
+    "kafkajs": "2.2.4",
+    "pg": "8.16.3"
+  },
+  "devDependencies": {
     "@fontsource-variable/inter": "5.3.0",
     "@fontsource-variable/space-grotesk": "5.3.0",
     "@fontsource/ibm-plex-mono": "5.3.0",
-    "ajv": "8.17.1",
-    "ajv-formats": "3.0.1",
-    "express": "5.3.0",
-    "kafkajs": "2.2.4",
-    "lucide-react": "1.66.0",
-    "pg": "8.16.3",
-    "react": "19.3.1",
-    "react-dom": "19.3.1"
-  },
-  "devDependencies": {
     "@types/express": "5.0.6",
     "@types/node": "24.19.4",
     "@types/pg": "8.23.1",
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "6.1.2",
+    "lucide-react": "1.66.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
     "typescript": "7.0.2",
     "vite": "8.3.5"
   }

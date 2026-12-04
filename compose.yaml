@@ -1,4 +1,8 @@
 name: fiber-event-hub-demo
+x-kafka-env: &kafka-env
+  KAFKA_BOOTSTRAP_SERVERS: eventhubs:9092
+  EVENTHUB_CONNECTION_STRING: Endpoint=sb://eventhubs;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;
+  KAFKAJS_LOG_LEVEL: ${KAFKAJS_LOG_LEVEL:-error}
 services:
   azurite:
     image: mcr.microsoft.com/azure-storage/azurite:3.35.0
@@ -16,36 +20,6 @@ services:
       - "127.0.0.1:${EMULATOR_HEALTH_PORT:-55300}:5300"
     depends_on:
       - azurite
-  postgres:
-    image: postgres:17-alpine
-    environment:
-      POSTGRES_DB: fiber
-      POSTGRES_USER: fiber
-      POSTGRES_PASSWORD: fiber-local-only
-    volumes:
-      - postgres-data:/var/lib/postgresql/data
-    ports:
-      - "127.0.0.1:${POSTGRES_HOST_PORT:-55432}:5432"
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U fiber -d fiber"]
-      interval: 2s
-      timeout: 3s
-      retries: 30
-  intake-db:
-    image: postgres:17-alpine
-    environment:
-      POSTGRES_DB: event_intake
-      POSTGRES_USER: intake
-      POSTGRES_PASSWORD: intake-local-only
-    volumes:
-      - intake-data:/var/lib/postgresql/data
-    ports:
-      - "127.0.0.1:${INTAKE_POSTGRES_HOST_PORT:-55433}:5432"
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U intake -d event_intake"]
-      interval: 2s
-      timeout: 3s
-      retries: 30
   producer-db:
     image: postgres:17-alpine
     environment:
@@ -61,81 +35,81 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
-  sink:
-    image: fiber-event-hub-demo:local
-    build: .
-    command: ["sink"]
-    environment: &app-env
-      KAFKA_BOOTSTRAP_SERVERS: eventhubs:9092
-      EVENTHUB_CONNECTION_STRING: Endpoint=sb://eventhubs;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;
-      DATABASE_URL: postgresql://fiber:fiber-local-only@postgres:5432/fiber
-      KAFKAJS_LOG_LEVEL: ${KAFKAJS_LOG_LEVEL:-error}
-    depends_on:
-      eventhubs:
-        condition: service_started
-      postgres:
-        condition: service_healthy
-    restart: on-failure
-    stop_grace_period: 30s
-  app:
-    image: fiber-event-hub-demo:local
-    build: .
-    profiles: ["tools"]
-    environment: *app-env
+  consumer-db:
+    image: postgres:17-alpine
+    environment:
+      # These existing database/user names and volume preserve the active inbox history.
+      POSTGRES_DB: event_intake
+      POSTGRES_USER: intake
+      POSTGRES_PASSWORD: intake-local-only
     volumes:
-      - ./:/workspace:ro
-    depends_on:
-      eventhubs:
-        condition: service_started
-      postgres:
-        condition: service_healthy
+      - intake-data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:${CONSUMER_POSTGRES_HOST_PORT:-55433}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U intake -d event_intake"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
   web:
     image: fiber-event-hub-demo:local
     build: .
-    entrypoint: ["node", "dist/server/apps/producer.js"]
     environment:
+      <<: *kafka-env
       APP_DATABASE_URL: postgresql://producer:producer-local-only@producer-db:5432/producer_app
-      INTAKE_BASE_URL: http://intake:8089
-      INTAKE_API_KEY: ${INTAKE_API_KEY:-fiber-intake-local-only}
+      CONSUMER_MONITOR_URL: http://consumer:8089
+      DEMO_CONTROL_API_KEY: ${DEMO_CONTROL_API_KEY:-fiber-control-local-only}
     ports:
       - "127.0.0.1:${WEB_HOST_PORT:-58080}:8088"
     depends_on:
       producer-db:
         condition: service_healthy
-      intake:
-        condition: service_started
-    restart: on-failure
-    stop_grace_period: 30s
-  intake-migrate:
-    image: fiber-event-hub-demo:local
-    build: .
-    entrypoint: ["node", "dist/server/apps/migrate.js"]
-    environment:
-      DATABASE_URL: postgresql://intake:intake-local-only@intake-db:5432/event_intake
-      LEGACY_DATABASE_URL: postgresql://fiber:fiber-local-only@postgres:5432/fiber
-    depends_on:
-      intake-db:
-        condition: service_healthy
-      postgres:
-        condition: service_healthy
-  intake:
-    image: fiber-event-hub-demo:local
-    build: .
-    entrypoint: ["node", "dist/server/apps/intake.js"]
-    environment:
-      <<: *app-env
-      DATABASE_URL: postgresql://intake:intake-local-only@intake-db:5432/event_intake
-      INTAKE_API_KEY: ${INTAKE_API_KEY:-fiber-intake-local-only}
-    ports:
-      - "127.0.0.1:${INTAKE_HOST_PORT:-58081}:8089"
-    depends_on:
-      intake-migrate:
-        condition: service_completed_successfully
       eventhubs:
         condition: service_started
     restart: on-failure
     stop_grace_period: 30s
+  consumer:
+    image: fiber-event-hub-demo:local
+    build: .
+    command: ["dist/server/apps/consumer.js"]
+    environment:
+      <<: *kafka-env
+      DATABASE_URL: postgresql://intake:intake-local-only@consumer-db:5432/event_intake
+      DEMO_CONTROL_API_KEY: ${DEMO_CONTROL_API_KEY:-fiber-control-local-only}
+    ports:
+      - "127.0.0.1:${CONSUMER_MONITOR_HOST_PORT:-58081}:8089"
+    depends_on:
+      consumer-db:
+        condition: service_healthy
+      eventhubs:
+        condition: service_started
+    restart: on-failure
+    stop_grace_period: 30s
+  test-db:
+    image: postgres:17-alpine
+    profiles: ["tools"]
+    environment:
+      POSTGRES_DB: demo_tests
+      POSTGRES_USER: tester
+      POSTGRES_PASSWORD: tests-local-only
+    tmpfs:
+      - /var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:${TEST_POSTGRES_HOST_PORT:-55435}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tester -d demo_tests"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  tools:
+    image: fiber-event-hub-demo:local
+    build: .
+    profiles: ["tools"]
+    environment:
+      <<: *kafka-env
+      TEST_DATABASE_URL: postgresql://tester:tests-local-only@test-db:5432/demo_tests
+    entrypoint: ["node"]
+    command: ["--version"]
 volumes:
-  postgres-data:
-  intake-data:
   producer-data:
+  intake-data:

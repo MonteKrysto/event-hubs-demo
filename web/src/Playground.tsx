@@ -38,8 +38,7 @@ type Outgoing = {
   last_error: string | null;
   partition_id: number | null;
   kafka_offset: string | null;
-  stage?: "local" | "central" | "handed_off" | "sent";
-  handed_off_at?: string | null;
+  stage?: "local" | "sent";
   tenant_id?: string;
   encounter_id?: string;
   source_version?: string;
@@ -81,19 +80,17 @@ type State = {
   groups: Group[];
   local?: {
     application_id: string;
-    counts: { created: number; pending: number; handed_off: number };
+    counts: { created: number; pending: number; sent: number };
     streams: {
       tenant_id: string;
       encounter_id: string;
       last_version: string;
     }[];
   };
-  central?: {
+  consumer?: {
     available: boolean;
     error: string | null;
     last_seen_at: string | null;
-    producer_enabled: boolean;
-    producer: { status: string; error: string | null };
   };
   ordering?: {
     ordering_key: string;
@@ -185,7 +182,7 @@ function App() {
     state?.groups.find((item) => item.group_id === selected) ||
     state?.groups[0];
   const locked = busy || !connection;
-  const remoteLocked = locked || state?.central?.available === false;
+  const remoteLocked = locked || state?.consumer?.available === false;
   async function action(path: string, body: object, success: string) {
     setBusy(true);
     setError("");
@@ -289,7 +286,7 @@ function App() {
         </div>
         <div
           className="transport-strip"
-          aria-label="Message path: application outbox to central intake to Event Hubs to consumer groups"
+          aria-label="Message path: application outbox directly to Event Hubs over Kafka to consumer groups"
         >
           <div className="transport-node source-node">
             <span className="transport-icon">
@@ -302,23 +299,6 @@ function App() {
           </div>
           <div
             className={`transport-link ${producerOff ? "paused" : ""} ${connection && !producerOff && (state?.local?.counts.pending || 0) > 0 ? "transmitting" : ""}`}
-            aria-hidden="true"
-          >
-            <span />
-            <i />
-            <span />
-          </div>
-          <div className="transport-node source-node">
-            <span className="transport-icon">
-              <Database size={23} />
-            </span>
-            <span>
-              <strong>Central intake saves</strong>
-              <small>Shared PostgreSQL queue</small>
-            </span>
-          </div>
-          <div
-            className={`transport-link ${state?.central?.available && state.central.producer_enabled && state.counts.queued > 0 ? "transmitting" : ""} ${state?.central && !state.central.producer_enabled ? "paused" : ""}`}
             aria-hidden="true"
           >
             <span />
@@ -361,13 +341,12 @@ function App() {
               : "Connecting to the local demo. Start it with make web if it is not running."}
           </div>
         )}
-        {connection && state?.central?.available === false && (
-          <div className="alert central-warning" role="status">
-            Central intake is unavailable. You can still create messages: they
-            wait in the application's local outbox. Central and consumer
-            information{" "}
-            {state.central.last_seen_at
-              ? `was last checked at ${time(state.central.last_seen_at)}`
+        {connection && state?.consumer?.available === false && (
+          <div className="alert consumer-warning" role="status">
+            Consumer monitoring is unavailable. You can still save and publish
+            messages directly to Event Hubs. Consumer information{" "}
+            {state.consumer.last_seen_at
+              ? `was last checked at ${time(state.consumer.last_seen_at)}`
               : "has not loaded yet"}
             .
           </div>
@@ -409,15 +388,15 @@ function App() {
                     "/api/producer",
                     { enabled: !state!.producer_enabled },
                     state!.producer_enabled
-                      ? "Application sender turned off. New messages will wait locally."
-                      : "Application sender turned on. The local outbox will retry automatically.",
+                      ? "Kafka publisher turned off. New messages will wait locally."
+                      : "Kafka publisher turned on. The local outbox will publish directly to Event Hubs.",
                   )
                 }
               />
             </div>
             <p className="pane-description">
               Creating a message saves it here first. The application sender
-              hands it to central intake, which delivers it to Event Hubs.
+              publishes it directly to Event Hubs using Kafka.
             </p>
             <div className="action-area">
               <div className="encounter-control">
@@ -476,13 +455,13 @@ function App() {
                     </>
                   ) : state?.producer.status === "error" ? (
                     <>
-                      <strong>Handoff failed.</strong> Messages stay saved
-                      locally and will retry automatically.
+                      <strong>Kafka publication failed.</strong> Messages stay
+                      saved locally and will retry automatically.
                     </>
                   ) : (
                     <>
                       <strong>Application sender is on.</strong> Local messages
-                      are handed to central intake automatically.
+                      are sent directly to Event Hubs using Kafka.
                     </>
                   )}
                 </span>
@@ -490,31 +469,6 @@ function App() {
               {state?.producer.error && (
                 <div className="inline-error" role="alert">
                   {state.producer.error}
-                </div>
-              )}
-              <div className="central-control">
-                <span>
-                  <strong>Central publisher</strong>
-                  <small>Off pauses central queue → Event Hubs.</small>
-                </span>
-                <Power
-                  enabled={state?.central?.producer_enabled ?? true}
-                  disabled={remoteLocked}
-                  name="Central publisher"
-                  onClick={() =>
-                    action(
-                      "/api/central-producer",
-                      { enabled: !state!.central!.producer_enabled },
-                      state!.central!.producer_enabled
-                        ? "Central publisher off. Accepted messages wait centrally."
-                        : "Central publisher on. Its queue will drain to Event Hubs.",
-                    )
-                  }
-                />
-              </div>
-              {state?.central?.producer.error && (
-                <div className="inline-error" role="alert">
-                  Central publisher: {state.central.producer.error}
                 </div>
               )}
               {state?.ordering
@@ -533,12 +487,12 @@ function App() {
             </div>
             <div className="stats">
               <div>
-                <strong>{number(state?.local?.counts.pending || 0)}</strong>
-                <span>Waiting locally</span>
+                <strong>{number(state?.counts.created || 0)}</strong>
+                <span>Saved locally</span>
               </div>
               <div className={state?.counts.queued ? "highlight" : ""}>
                 <strong>{number(state?.counts.queued || 0)}</strong>
-                <span>Waiting centrally</span>
+                <span>Waiting in outbox</span>
               </div>
               <div>
                 <strong>{number(state?.counts.sent || 0)}</strong>
@@ -608,13 +562,9 @@ function App() {
                         >
                           {message.sent_at
                             ? "Sent"
-                            : message.stage === "handed_off"
-                              ? "Handed off"
-                              : message.last_error
-                                ? "Will retry"
-                                : message.stage === "local"
-                                  ? "Queued locally"
-                                  : "Queued centrally"}
+                            : message.last_error
+                              ? "Will retry"
+                              : "Queued locally"}
                         </span>
                         <time>{time(message.created_at)}</time>
                       </span>
@@ -624,11 +574,7 @@ function App() {
                       <p>
                         {message.sent_at
                           ? `Event Hubs accepted this message at ${time(message.sent_at)}. Partition ${message.partition_id}, offset ${message.kafka_offset}.`
-                          : message.stage === "local"
-                            ? "Saved in the application database and local outbox. Waiting for central intake to confirm acceptance."
-                            : message.stage === "handed_off"
-                              ? "Central intake confirmed this handoff. Broker delivery is not shown in the latest central history."
-                              : "Saved in the central PostgreSQL queue. It stays here until Event Hubs acknowledges delivery."}
+                          : "Saved in the application's transactional outbox. Waiting for an Event Hubs acknowledgment over Kafka."}
                       </p>
                       {message.last_error && (
                         <p className="error-text">
@@ -642,12 +588,6 @@ function App() {
                           {message.encounter_id} · Source version:{" "}
                           {message.source_version}. This version keeps its place
                           across retries.
-                        </p>
-                      )}
-                      {message.handed_off_at && (
-                        <p>
-                          Central handoff confirmed:{" "}
-                          {time(message.handed_off_at)}.
                         </p>
                       )}
                       <p>
@@ -875,20 +815,20 @@ function App() {
               <p>
                 Creating messages saves the application's records and an
                 outgoing batch together in one database transaction. If either
-                save fails, neither is kept. The sender retries that same batch
-                until central intake confirms its own durable save. Each
+                save fails, neither is kept. The publisher retries each saved
+                message until Event Hubs acknowledges it over Kafka. Each
                 encounter's next version is assigned in that same transaction.
               </p>
             </div>
             <div>
               <Layers3 size={22} />
-              <h3>Hand off centrally</h3>
+              <h3>Publish directly over Kafka</h3>
               <p>
-                Central intake saves its own copy before replying. The local
-                outbox is then marked handed off. A separate central publisher
-                retries delivery to Event Hubs. Pausing either sender shows
-                which queue is responsible for waiting messages. A missing or
-                failed version holds only that encounter's later updates.
+                The producer's background worker reads its local outbox and
+                publishes directly to Event Hubs. There is no central intake API
+                or staging database in this path. Each event keeps its ID and
+                encounter version across retries. A failed version holds only
+                that encounter's later updates.
               </p>
             </div>
             <div>
@@ -907,12 +847,12 @@ function App() {
             Pause controls simulate worker outages. They do not shut down the
             whole application or Event Hubs. A send already in progress can
             finish while a worker turns off. The application's database must be
-            available to create messages. If central intake is down, locally
-            saved messages wait and retry. Earlier central history is preserved;
-            it is not copied back into the new application database. Consumer
-            catch-up depends on Event Hubs retention; the local emulator is
-            temporary and loses its event log when restarted. The browser
-            receives updates through server-sent events.
+            available to create messages. If Kafka is unavailable, locally saved
+            messages wait and retry. Consumer storage and its monitoring API are
+            independent of publication. Earlier history is preserved during the
+            upgrade. Consumer catch-up depends on Event Hubs retention; the
+            local emulator is temporary and loses its event log when restarted.
+            The browser receives updates through server-sent events.
           </p>
           <details className="technical">
             <summary>Connection details</summary>
